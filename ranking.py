@@ -17,7 +17,7 @@ from dataclasses import dataclass
 from decimal import Decimal
 from typing import Iterable
 
-from retailers._components import normalize_gpu
+from retailers._components import is_modern_desktop_cpu, normalize_gpu
 from retailers.base import Listing
 
 
@@ -55,20 +55,41 @@ LAPTOP_CPU_VALUES = {
 
 # Desktop CPU street-value contributions in CAD.
 DESKTOP_CPU_VALUES = {
+    # AMD Ryzen 9000 (AM5)
     "9950X3D": 950, "9950X": 760, "9900X3D": 760, "9900X": 600,
-    "9800X3D": 700, "9700X": 430, "9600X": 330,
-    "7950X3D": 750, "7950X": 620, "7900X3D": 620, "7900X": 500,
-    "7800X3D": 570, "7700X": 350, "7700": 320, "7600X": 270,
-    "8700G": 340, "8700F": 290, "5700G": 220, "5700X": 210,
-    "285K": 760, "285KF": 730, "265K": 520, "265KF": 500,
-    "245K": 360, "245KF": 340,
-    "14900KS": 720, "14900K": 620, "14900KF": 590, "14900F": 470,
-    "14700K": 500, "14700KF": 470, "14700F": 390,
+    "9850X3D": 740, "9800X3D": 700, "9700X": 430, "9600X": 330, "9600": 300,
+    # AMD Ryzen 7000 / 8000 (AM5)
+    "7950X3D": 750, "7950X": 620, "7900X3D": 620, "7900X": 500, "7900": 460,
+    "7800X3D": 570, "7700X": 350, "7700": 320, "7600X": 270, "7600": 250,
+    "7500F": 220,
+    "8700G": 340, "8700F": 290, "8500G": 220, "8400F": 210,
+    # AMD Ryzen 5000 (AM4)
+    "5800X3D": 380, "5800XT": 240, "5800X": 230, "5700X3D": 310,
+    "5700G": 220, "5700X": 210, "5700": 185,
+    "5600X": 180, "5600": 165, "5500X3D": 230, "5500": 130,
+    # Intel Core Ultra 200S (LGA 1851)
+    "285K": 760, "285KF": 730, "285": 680,
+    "265K": 520, "265KF": 500, "265": 470, "265F": 450,
+    "245K": 360, "245KF": 340, "245": 320,
+    "235": 290, "225": 270, "225F": 250,
+    # Intel Core 14th Gen (LGA 1700)
+    "14900KS": 720, "14900K": 620, "14900KF": 590, "14900": 510, "14900F": 470,
+    "14700K": 500, "14700KF": 470, "14700": 430, "14700F": 390,
     "14600K": 360, "14600KF": 340, "14500": 280,
-    "14400F": 240, "14400": 260,
-    "13900K": 540, "13900KF": 510, "13700K": 410,
-    "13700F": 330, "13600K": 320, "13400F": 210,
-    "12900K": 390, "12900KF": 370, "12700K": 290,
+    "14400": 260, "14400F": 240,
+    # Intel Core 13th Gen (LGA 1700)
+    "13900K": 540, "13900KF": 510, "13900F": 430,
+    "13700K": 410, "13700KF": 390, "13700F": 330,
+    "13600K": 320, "13600KF": 300, "13400": 230, "13400F": 210,
+    # Intel Core 12th Gen (LGA 1700)
+    "12900K": 390, "12900KF": 370, "12700K": 290, "12700KF": 275, "12700F": 250,
+    "12600K": 230, "12600KF": 215, "12400": 190, "12400F": 175,
+    # Legacy desktop CPUs — priced realistically low so old marketplace builds
+    # cannot game the ranking.
+    "11700K": 155, "11700F": 140, "11400F": 110,
+    "10700": 125, "10700F": 120, "10400F": 95,
+    "9700": 95, "8700": 80, "8400": 65, "6700": 50,
+    "3700X": 105, "3600": 85,
 }
 
 LAPTOP_GPU_VALUES = {
@@ -82,16 +103,25 @@ LAPTOP_GPU_VALUES = {
 }
 
 DESKTOP_GPU_VALUES = {
+    # NVIDIA RTX 50 / 40 / 30 / 20
     "RTX 5090": 2800, "RTX 5080": 1650, "RTX 5070 Ti": 1050,
     "RTX 5070": 760, "RTX 5060 Ti": 600, "RTX 5060": 460,
-    "RTX 5050": 350, "RTX 4090": 2200, "RTX 4080 Super": 1400,
-    "RTX 4080": 1300, "RTX 4070 Ti": 900, "RTX 4070 Super": 820,
-    "RTX 4070": 700, "RTX 4060 Ti": 520, "RTX 4060": 400,
-    "RTX 3050": 230, "RTX 2060": 180,
-    "RX 9070 XT": 1000, "RX 9070": 820, "RX 9060 XT": 560,
-    "RX 7900 XT": 900, "RX 7900 GRE": 720, "RX 7800 XT": 650,
-    "RX 7700 XT": 520, "RX 7600 XT": 390, "RX 7600": 320,
-    "RX 550": 70,
+    "RTX 5050": 330,
+    "RTX 4090": 2200, "RTX 4080 Super": 1400, "RTX 4080": 1300,
+    "RTX 4070 Ti Super": 1020, "RTX 4070 Ti": 900,
+    "RTX 4070 Super": 820, "RTX 4070": 700,
+    "RTX 4060 Ti": 520, "RTX 4060": 400,
+    "RTX 3080 Ti": 720, "RTX 3080": 620, "RTX 3070 Ti": 460,
+    "RTX 3070": 420, "RTX 3060 Ti": 350, "RTX 3060": 290,
+    "RTX 3050": 220, "RTX 2060": 170,
+    # AMD Radeon RX 9000 / 7000 / 6000
+    "RX 9070 XT": 1000, "RX 9070": 820, "RX 9060 XT": 540, "RX 9060": 420,
+    "RX 7900 XTX": 1150, "RX 7900 XT": 900, "RX 7900 GRE": 720,
+    "RX 7800 XT": 650, "RX 7700 XT": 520, "RX 7600 XT": 390, "RX 7600": 320,
+    "RX 6750 XT": 360, "RX 6700 XT": 330, "RX 6650 XT": 260,
+    "RX 6600": 220, "RX 6500 XT": 140, "RX 550": 70,
+    # Intel Arc
+    "Arc B580": 370, "Arc B570": 310, "Arc A770": 320, "Arc A750": 250,
 }
 
 CONDITION_MULTIPLIERS = {
@@ -110,21 +140,35 @@ class RankedDeal:
     confidence: str
 
 
+def value_rating(value_index: Decimal) -> tuple[str, str]:
+    """Return ``(emoji, short_label)`` describing a deal's value index."""
+    if value_index >= Decimal("120"):
+        return "🔥", "Exceptional value"
+    if value_index >= Decimal("105"):
+        return "⭐", "Great value"
+    if value_index >= Decimal("95"):
+        return "👍", "Solid value"
+    return "➖", "Near MSRP"
+
+
 def _fallback_cpu_value(cpu: str, product_type: str) -> Decimal:
     """Conservative fallback for a normalized model missing from the table."""
     digits = re.search(r"(\d{3,5})", cpu)
     if not digits:
-        return Decimal("350")
+        return Decimal("350") if product_type == "laptop" else Decimal("150")
     model = digits.group(1)
     if product_type == "prebuilt":
-        # Unknown modern desktop CPUs get a deliberately modest estimate.
+        if not is_modern_desktop_cpu(cpu):
+            return Decimal("90")
         if model.startswith(("9", "7")):
             return Decimal("330")
         if model.startswith("14"):
             return Decimal("280")
         if model.startswith("13"):
             return Decimal("240")
-        return Decimal("200")
+        if model.startswith(("2", "3")):
+            return Decimal("260")
+        return Decimal("180")
     if "HX" in cpu:
         return Decimal("500")
     if cpu.endswith(("H", "HS")):
@@ -156,7 +200,12 @@ def estimate_fair_value(listing: Listing) -> tuple[Decimal, Decimal, str]:
     gpu_cad, gpu_known = gpu_value(listing.gpu, product_type)
 
     if product_type == "prebuilt":
-        platform_cad = Decimal("550")  # board/case/PSU/storage/OS/assembly
+        # Modern AM5/LGA1700/LGA1851 platforms include a fuller board/PSU/SSD
+        # allowance; legacy pre-12th-gen / pre-Ryzen-5000 builds get a reduced
+        # allowance so decade-old marketplace towers don't outrank current rigs.
+        platform_cad = (
+            Decimal("550") if is_modern_desktop_cpu(listing.cpu) else Decimal("320")
+        )
         ram_per_gb = Decimal("5")
     else:
         platform_cad = Decimal("650") if listing.cpu.startswith("M") else Decimal("550")

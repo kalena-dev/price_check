@@ -1,13 +1,15 @@
-"""laptop-price-watcher entry point.
+"""laptop-price-watcher entry point (laptops + prebuilt gaming desktops).
 
-Loads config.yaml, expands watch_tiers into a flat ceiling map, runs each
-configured retailer, diffs against state.db, fires Discord embeds on
-NEW/DROP, and writes back state.
+Loads config.yaml, expands watch_tiers (laptops by CPU) and prebuilt_watch_tiers
+(prebuilt desktops by GPU) into ceiling maps, runs each configured retailer,
+diffs against state.db, fires Discord embeds on NEW/DROP, posts a daily
+scannable digest (or legacy stack), and writes back state.
 
 Flags:
     --once               single run, then exit (default behavior anyway)
     --dry-run            print would-be alerts; no Discord, no DB writes
     --retailer NAME      restrict to one retailer (repeatable)
+    --digest-preview     print current Top 10 laptops & prebuilts from state.db
     --debug              print scan stats per retailer
 """
 
@@ -27,6 +29,7 @@ from dotenv import load_dotenv
 
 from notifier import discord as notifier
 from ranking import rank_listings
+from retailers._components import is_modern_desktop_cpu, normalize_gpu
 from retailers.base import (
     Listing,
     Retailer,
@@ -55,8 +58,23 @@ RETAILER_REGISTRY = {
     "bestbuy_prebuilts": (
         "retailers.bestbuy_prebuilts", "BestBuyPrebuilts",
     ),
+    "newegg_prebuilts": (
+        "retailers.newegg_prebuilts", "NeweggPrebuilts",
+    ),
     "walmart_prebuilts": (
         "retailers.walmart_prebuilts", "WalmartPrebuilts",
+    ),
+    "canadacomputers_prebuilts": (
+        "retailers.canadacomputers_prebuilts", "CanadaComputersPrebuilts",
+    ),
+    "lenovo_prebuilts": (
+        "retailers.lenovo_prebuilts", "LenovoPrebuilts",
+    ),
+    "memoryexpress_prebuilts": (
+        "retailers.memoryexpress_prebuilts", "MemoryExpressPrebuilts",
+    ),
+    "redflagdeals_prebuilts": (
+        "retailers.redflagdeals_prebuilts", "RedFlagDealsPrebuilts",
     ),
 }
 
@@ -70,10 +88,22 @@ def expand_watch_tiers(config: dict) -> dict[str, Decimal]:
     """Flatten watch_tiers into {canonical_cpu: max_price_cad}."""
     out: dict[str, Decimal] = {}
     tiers = config.get("watch_tiers") or {}
-    for tier_name, tier in tiers.items():
+    for _tier_name, tier in tiers.items():
         ceiling = Decimal(str(tier.get("max_price_cad", 0)))
         for cpu in tier.get("cpus", []):
             out[cpu] = ceiling
+    return out
+
+
+def expand_prebuilt_watch_tiers(config: dict) -> dict[str, Decimal]:
+    """Flatten prebuilt_watch_tiers into {canonical_gpu: max_price_cad}."""
+    out: dict[str, Decimal] = {}
+    tiers = config.get("prebuilt_watch_tiers") or {}
+    for _tier_name, tier in tiers.items():
+        ceiling = Decimal(str(tier.get("max_price_cad", 0)))
+        for gpu in tier.get("gpus", []):
+            canonical = normalize_gpu(str(gpu)) or str(gpu)
+            out[canonical] = ceiling
     return out
 
 
@@ -111,6 +141,39 @@ def listing_passes_filters(
     return True
 
 
+def _print_digest_preview(config: dict, db_path: Path) -> int:
+    ranking_config = config.get("ranking") or {}
+    max_price = min(
+        Decimal("3000"),
+        Decimal(str(ranking_config.get("max_price_cad", 3000))),
+    )
+    max_age = float(ranking_config.get("max_age_hours", 36))
+    laptop_limit = min(10, int(ranking_config.get("laptop_limit", 10)))
+    prebuilt_limit = min(10, int(ranking_config.get("prebuilt_limit", 10)))
+
+    with Store(db_path) as store:
+        laptop_ranked = rank_listings(
+            store.current_listings(
+                "laptop", max_age_hours=max_age, max_price_cad=max_price,
+            ),
+            product_type="laptop",
+            max_price_cad=max_price,
+            limit=laptop_limit,
+        )
+        prebuilt_ranked = rank_listings(
+            store.current_listings(
+                "prebuilt", max_age_hours=max_age, max_price_cad=max_price,
+            ),
+            product_type="prebuilt",
+            max_price_cad=max_price,
+            limit=prebuilt_limit,
+        )
+
+    print(notifier.format_terminal_digest(laptop_ranked, "laptop"))
+    print(notifier.format_terminal_digest(prebuilt_ranked, "prebuilt"))
+    return 0
+
+
 def run(args: argparse.Namespace) -> int:
     logging.basicConfig(
         level=logging.DEBUG if args.debug else logging.INFO,
@@ -119,14 +182,25 @@ def run(args: argparse.Namespace) -> int:
     log = logging.getLogger("watcher")
 
     config = load_config(args.config)
+    if getattr(args, "digest_preview", False):
+        return _print_digest_preview(config, args.db)
+
     ceilings = expand_watch_tiers(config)
     if not ceilings:
         log.error("no CPUs configured in watch_tiers — aborting")
         return 2
 
+    prebuilt_ceilings = expand_prebuilt_watch_tiers(config)
+    require_modern_desktop_cpu = bool(config.get("prebuilt_require_modern_cpu", True))
+
     cpu_filter = list(ceilings.keys())
-    log.info("watching %d CPUs across %d tiers", len(cpu_filter),
-             len(config.get("watch_tiers", {})))
+    log.info(
+        "watching %d laptop CPUs across %d tiers; %d prebuilt GPUs across %d tiers",
+        len(cpu_filter),
+        len(config.get("watch_tiers", {})),
+        len(prebuilt_ceilings),
+        len(config.get("prebuilt_watch_tiers", {})),
+    )
 
     configured_retailers = config.get("retailers", [])
     configured_prebuilts = config.get("prebuilt_retailers", [])
@@ -161,11 +235,12 @@ def run(args: argparse.Namespace) -> int:
     max_per_retailer = int(config.get("max_alerts_per_retailer", 10))
 
     if args.dry_run:
-        embeds_to_post: list[dict] = []
         store = None
     else:
         store = Store(args.db)
-        embeds_to_post = []
+
+    embeds_to_post: list[dict] = []
+    posted_alert_records: list[tuple[Listing, str, Decimal | None]] = []
 
     for key in retailer_keys:
         try:
@@ -200,7 +275,7 @@ def run(args: argparse.Namespace) -> int:
             stats["matched_cpu"] += 1
 
             # Persist negative stock observations before filtering: otherwise
-            # yesterday's in-stock snapshot would remain in the carousel.
+            # yesterday's in-stock snapshot would remain in the catalog.
             if listing.availability == "out_of_stock":
                 stats["out_of_stock"] += 1
                 if store is not None:
@@ -219,7 +294,7 @@ def run(args: argparse.Namespace) -> int:
                 if listing.price_cad <= ceiling:
                     stats["would_alert_new"] += 1
                     log.info(
-                        "[DRY] NEW %s %s — %s @ $%s (ceiling $%s)",
+                        "[DRY] NEW LAPTOP %s %s — %s @ $%s (ceiling $%s)",
                         listing.retailer, listing.cpu, listing.title[:80],
                         listing.price_cad, ceiling,
                     )
@@ -230,7 +305,7 @@ def run(args: argparse.Namespace) -> int:
                 continue
             stats[f"alert_{decision.reason.lower()}"] += 1
             log.info(
-                "%s %s %s — $%s",
+                "%s LAPTOP %s %s — $%s",
                 decision.reason, listing.retailer, listing.cpu, listing.price_cad,
             )
             if webhook_url:
@@ -238,26 +313,27 @@ def run(args: argparse.Namespace) -> int:
                     retailer_alerts.append(
                         notifier.build_embed(listing, decision.reason, decision.prev_price)
                     )
+                    posted_alert_records.append(
+                        (listing, decision.reason, decision.prev_price)
+                    )
                 else:
                     retailer_alerts_suppressed += 1
 
-        # Add this retailer's embeds to the global queue, plus a summary if
-        # we suppressed anything.
         embeds_to_post.extend(retailer_alerts)
         if retailer_alerts_suppressed > 0:
             embeds_to_post.append(notifier.build_summary_embed(
                 key, len(retailer_alerts), retailer_alerts_suppressed,
             ))
             log.warning(
-                "%s: capped at %d alerts; %d more suppressed (raise config "
-                "ceilings or add max_alerts_per_retailer)",
+                "%s: capped at %d alerts; %d more suppressed (tighten config "
+                "ceilings or adjust max_alerts_per_retailer)",
                 key, len(retailer_alerts), retailer_alerts_suppressed,
             )
 
         log.info("%s stats: %s", key, dict(stats))
 
-    # Prebuilts are catalogued for value rankings rather than threshold alerts.
-    # Their desktop CPUs use a separate normalizer in the dedicated adapters.
+    # Prebuilt gaming desktops: catalogued for daily value rankings AND eligible
+    # for NEW/DROP webhook alerts when prebuilt_watch_tiers is configured.
     ranking_config = config.get("ranking") or {}
     max_print_price = min(
         Decimal("3000"),
@@ -287,6 +363,9 @@ def run(args: argparse.Namespace) -> int:
             continue
 
         stats["scanned"] = len(listings)
+        retailer_alerts = []
+        retailer_alerts_suppressed = 0
+
         for listing in listings:
             if listing.product_type != "prebuilt":
                 continue
@@ -301,18 +380,81 @@ def run(args: argparse.Namespace) -> int:
             stats["passed_filters"] += 1
             if listing.price_cad <= max_print_price:
                 stats["under_print_cap"] += 1
-            if args.dry_run:
-                continue
-            store.record_listing(listing)
+
+            gpu_key = normalize_gpu(listing.gpu or "") or (listing.gpu or "")
+            ceiling = prebuilt_ceilings.get(gpu_key)
+            cpu_eligible = (
+                not require_modern_desktop_cpu
+                or is_modern_desktop_cpu(listing.cpu)
+            )
+
+            if ceiling is not None and cpu_eligible:
+                stats["matched_alert_tier"] += 1
+                if listing.price_cad <= ceiling:
+                    stats["under_ceiling"] += 1
+                if args.dry_run:
+                    if listing.price_cad <= ceiling:
+                        stats["would_alert_new"] += 1
+                        log.info(
+                            "[DRY] NEW PREBUILT %s %s/%s — %s @ $%s (ceiling $%s)",
+                            listing.retailer, gpu_key, listing.cpu,
+                            listing.title[:75], listing.price_cad, ceiling,
+                        )
+                    continue
+
+                decision = store.upsert_and_diff(listing, ceiling, drop_pct)
+                if decision.reason is None:
+                    continue
+                stats[f"alert_{decision.reason.lower()}"] += 1
+                log.info(
+                    "%s PREBUILT %s %s/%s — $%s",
+                    decision.reason, listing.retailer, gpu_key,
+                    listing.cpu, listing.price_cad,
+                )
+                if webhook_url:
+                    if len(retailer_alerts) < max_per_retailer:
+                        retailer_alerts.append(
+                            notifier.build_embed(
+                                listing, decision.reason, decision.prev_price
+                            )
+                        )
+                        posted_alert_records.append(
+                            (listing, decision.reason, decision.prev_price)
+                        )
+                    else:
+                        retailer_alerts_suppressed += 1
+            else:
+                if args.dry_run:
+                    continue
+                store.record_listing(listing)
+
+        embeds_to_post.extend(retailer_alerts)
+        if retailer_alerts_suppressed > 0:
+            embeds_to_post.append(notifier.build_summary_embed(
+                key, len(retailer_alerts), retailer_alerts_suppressed,
+            ))
+            log.warning(
+                "%s: capped at %d alerts; %d more suppressed",
+                key, len(retailer_alerts), retailer_alerts_suppressed,
+            )
+
         log.info("%s stats: %s", key, dict(stats))
 
     if not args.dry_run and webhook_url and embeds_to_post:
-        notifier.post(webhook_url, embeds_to_post)
-        log.info("posted %d alert embeds to Discord", len(embeds_to_post))
+        final_alert_embeds = list(embeds_to_post)
+        if len(posted_alert_records) >= 2:
+            final_alert_embeds.insert(
+                0, notifier.build_alert_digest_embed(posted_alert_records)
+            )
+        notifier.post(webhook_url, final_alert_embeds)
+        log.info("posted %d alert embeds to Discord", len(final_alert_embeds))
 
-    # Interactive menus are posted by the persistent bot, not a webhook.
-    # Keep the old stack available only as an explicit compatibility option.
-    ranking_enabled = ranking_config.get("presentation", "menu") == "stack" and (
+    # Daily webhook value rankings:
+    #   "digest" — scannable Top-10 leaderboard + Top N spotlight cards per category
+    #   "stack"  — legacy worst-to-best 10-embed stack
+    #   "menu"   — disabled for webhooks (handled by persistent discord_bot.py)
+    presentation = str(ranking_config.get("presentation", "menu")).lower()
+    ranking_enabled = presentation in {"digest", "stack"} and (
         ranking_config.get("post_daily", True)
         or ranking_config.get("post_each_cycle", False)
     )
@@ -320,6 +462,7 @@ def run(args: argparse.Namespace) -> int:
         max_age = float(ranking_config.get("max_age_hours", 36))
         laptop_limit = min(10, int(ranking_config.get("laptop_limit", 10)))
         prebuilt_limit = min(10, int(ranking_config.get("prebuilt_limit", 10)))
+        spotlight_count = int(ranking_config.get("spotlight_count", 3))
         laptop_ranked = rank_listings(
             store.current_listings(
                 "laptop", max_age_hours=max_age, max_price_cad=max_print_price,
@@ -346,19 +489,41 @@ def run(args: argparse.Namespace) -> int:
             should_post = store.claim_daily_ranking()
 
         if should_post:
-            if laptop_ranked:
-                notifier.post(
-                    webhook_url,
-                    notifier.build_ranking_embeds(laptop_ranked, "laptop"),
-                )
-            if prebuilt_ranked:
-                notifier.post(
-                    webhook_url,
-                    notifier.build_ranking_embeds(prebuilt_ranked, "prebuilt"),
-                )
+            if presentation == "digest":
+                if laptop_ranked:
+                    notifier.post(
+                        webhook_url,
+                        notifier.build_digest_embeds(
+                            laptop_ranked,
+                            "laptop",
+                            spotlight_count=spotlight_count,
+                            max_price_cad=max_print_price,
+                        ),
+                    )
+                if prebuilt_ranked:
+                    notifier.post(
+                        webhook_url,
+                        notifier.build_digest_embeds(
+                            prebuilt_ranked,
+                            "prebuilt",
+                            spotlight_count=spotlight_count,
+                            max_price_cad=max_print_price,
+                        ),
+                    )
+            else:
+                if laptop_ranked:
+                    notifier.post(
+                        webhook_url,
+                        notifier.build_ranking_embeds(laptop_ranked, "laptop"),
+                    )
+                if prebuilt_ranked:
+                    notifier.post(
+                        webhook_url,
+                        notifier.build_ranking_embeds(prebuilt_ranked, "prebuilt"),
+                    )
             log.info(
-                "posted value rankings: %d laptops, %d prebuilts",
-                len(laptop_ranked), len(prebuilt_ranked),
+                "posted daily %s rankings: %d laptops, %d prebuilts",
+                presentation, len(laptop_ranked), len(prebuilt_ranked),
             )
         else:
             log.info("automatic value ranking is not due; skipping this cycle")
@@ -381,6 +546,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="Print would-be alerts; no Discord, no DB writes")
     parser.add_argument("--retailer", action="append", default=[],
                         help="Restrict to one retailer (repeatable)")
+    parser.add_argument("--digest-preview", action="store_true",
+                        help="Print current Top 10 laptops & prebuilts from state.db")
     parser.add_argument("--debug", action="store_true",
                         help="Verbose logging + per-retailer scan stats")
     args = parser.parse_args(argv)

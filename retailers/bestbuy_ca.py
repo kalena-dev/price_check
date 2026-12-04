@@ -14,11 +14,15 @@ from __future__ import annotations
 
 import logging
 import re
+from dataclasses import replace
 from decimal import Decimal
 
 from bs4 import BeautifulSoup
 
-from retailers._availability import bestbuy_availability
+from retailers._availability import (
+    bestbuy_availability,
+    fetch_bestbuy_batch_availability,
+)
 from retailers._components import parse_system_ram
 from retailers._http import make_client
 from retailers._normalize import normalize_cpu
@@ -125,6 +129,18 @@ class BestBuyCA(Retailer):
                     raise
                 except Exception as e:
                     logger.warning("bestbuy_ca: query %r failed: %s", query, e)
+            unknown_skus = [
+                item.sku for item in listings if item.availability == "unknown"
+            ]
+            if unknown_skus:
+                live_stock = fetch_bestbuy_batch_availability(client, unknown_skus)
+                if live_stock:
+                    listings = [
+                        replace(item, availability=live_stock[item.sku])
+                        if item.sku in live_stock and item.availability == "unknown"
+                        else item
+                        for item in listings
+                    ]
         return listings
 
     def _search_one(

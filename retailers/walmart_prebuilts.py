@@ -29,7 +29,8 @@ logger = logging.getLogger(__name__)
 
 SEARCH_QUERIES = (
     "prebuilt gaming PC",
-    "RTX 5070 desktop",
+    "RTX 5070 gaming desktop",
+    "RTX 5060 gaming desktop",
     "Radeon RX gaming desktop",
 )
 MIN_PREBUILT_PRICE = Decimal("500")

@@ -2,12 +2,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 import logging
 import re
 import time
 from decimal import Decimal
 
-from retailers._availability import bestbuy_availability
+from retailers._availability import (
+    bestbuy_availability,
+    fetch_bestbuy_batch_availability,
+)
 from retailers._components import (
     looks_like_prebuilt,
     normalize_desktop_cpu,
@@ -25,9 +29,16 @@ GAMING_DESKTOP_CATEGORY = "30441"
 PAGE_SIZE = 24
 MAX_PAGES_PER_QUERY = 2
 SEARCH_QUERIES = (
-    "RTX 50 gaming desktop",
+    "",                         # top relevance in Gaming Desktops (featured deals)
+    "RTX 5080",
+    "RTX 5070 Ti",
+    "RTX 5070",
+    "RTX 5060 Ti",
+    "RTX 5060",
+    "RTX 4070",
+    "Radeon RX 9070",
+    "Radeon RX 9060",
     "RTX 40 gaming desktop",
-    "Radeon RX gaming desktop",
 )
 _HEADERS = {
     "Accept": "application/json, text/plain, */*",
@@ -46,7 +57,7 @@ class BestBuyPrebuilts(Retailer):
         with make_client(extra_headers=_HEADERS) as client:
             for query_index, query in enumerate(SEARCH_QUERIES):
                 if query_index:
-                    time.sleep(0.3)
+                    time.sleep(0.25)
                 for page in range(1, MAX_PAGES_PER_QUERY + 1):
                     try:
                         chunk, has_more = self._search_page(
@@ -59,12 +70,30 @@ class BestBuyPrebuilts(Retailer):
                                 "after rate limit",
                                 len(listings),
                             )
-                            return listings
+                            return self._enrich_availability(client, listings)
                         raise
                     listings.extend(chunk)
                     if not has_more:
                         break
+            listings = self._enrich_availability(client, listings)
         return listings
+
+    @staticmethod
+    def _enrich_availability(client, listings: list[Listing]) -> list[Listing]:
+        unknown_skus = [
+            item.sku for item in listings if item.availability == "unknown"
+        ]
+        if not unknown_skus:
+            return listings
+        live_stock = fetch_bestbuy_batch_availability(client, unknown_skus)
+        if not live_stock:
+            return listings
+        return [
+            replace(item, availability=live_stock[item.sku])
+            if item.sku in live_stock and item.availability == "unknown"
+            else item
+            for item in listings
+        ]
 
     def _search_page(
         self,
@@ -73,16 +102,18 @@ class BestBuyPrebuilts(Retailer):
         page: int,
         seen: set[str],
     ) -> tuple[list[Listing], bool]:
-        resp = client.get(
-            SEARCH_URL,
-            params={
-                "categoryid": GAMING_DESKTOP_CATEGORY,
-                "query": query,
-                "page": page,
-                "pageSize": PAGE_SIZE,
-                "lang": "en-CA",
-            },
-        )
+        params: dict[str, object] = {
+            "categoryid": GAMING_DESKTOP_CATEGORY,
+            "page": page,
+            "pageSize": PAGE_SIZE,
+            "lang": "en-CA",
+        }
+        if query:
+            params["query"] = query
+        else:
+            params["sortBy"] = "relevance"
+
+        resp = client.get(SEARCH_URL, params=params)
         if resp.status_code in (403, 429, 503):
             raise RetailerBlockedError(
                 f"bestbuy_prebuilts returned HTTP {resp.status_code}"
@@ -127,13 +158,16 @@ class BestBuyPrebuilts(Retailer):
         title = str(product.get("name") or "").strip()
         description = str(product.get("shortDescription") or "")
         text = f"{title} {description}"
-        if not title or not looks_like_prebuilt(title):
+        in_desktop_cat = (
+            str(product.get("primaryParentCategoryId") or "") == GAMING_DESKTOP_CATEGORY
+            or "desktop" in str(product.get("categoryName") or "").lower()
+        )
+        if not title or not looks_like_prebuilt(title, trusted_category=in_desktop_cat):
             return None
 
         cpu = normalize_desktop_cpu(text)
         gpu = normalize_gpu(text)
-        # A complete value estimate needs at least a known CPU. Gaming-desktop
-        # searches are required to expose a discrete GPU as well.
+        # A complete value estimate needs at least a known CPU and discrete GPU.
         if cpu is None or gpu is None:
             return None
 

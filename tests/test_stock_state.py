@@ -106,7 +106,7 @@ def test_watcher_records_sold_out_before_filters(tmp_path, monkeypatch):
         assert store.current_listings("prebuilt") == []
 
 
-@pytest.mark.parametrize("presentation, expected_posts", [(None, 0), ("menu", 0), ("stack", 1)])
+@pytest.mark.parametrize("presentation, expected_posts", [(None, 0), ("menu", 0), ("digest", 1), ("stack", 1)])
 def test_watcher_only_sends_ranking_stacks_when_explicitly_enabled(tmp_path, monkeypatch, presentation, expected_posts):
     import argparse
     import watcher

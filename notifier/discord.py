@@ -1,27 +1,33 @@
-"""Discord webhook notifier — rich embed builder + poster."""
+"""Discord webhook notifier — rich embed builders, quick-scan digests, and poster."""
 
 from __future__ import annotations
 
 import argparse
 import logging
 import os
+import re
 import sys
 from datetime import datetime, timezone
 from decimal import Decimal
+from typing import Sequence
 
 import httpx
 from dotenv import load_dotenv
 
-from ranking import RankedDeal
+from ranking import RankedDeal, estimate_fair_value, value_rating
+from retailers._components import normalize_gpu, parse_storage_label
 from retailers.base import Listing
 
 logger = logging.getLogger(__name__)
 
 
-COLOR_NEW = 0x57F287    # green
-COLOR_DROP = 0xFEE75C   # yellow/orange
-COLOR_ERROR = 0xED4245  # red, used for "scraper broken" notices
-COLOR_RANKED = 0x5865F2  # blurple
+COLOR_NEW = 0x2ECC71             # emerald green (new laptop deal)
+COLOR_NEW_PREBUILT = 0x1ABC9C    # teal (new prebuilt desktop deal)
+COLOR_DROP = 0xFEE75C            # gold/yellow (price drop)
+COLOR_ERROR = 0xED4245           # red (scraper issue / summary warning)
+COLOR_RANKED = 0x5865F2          # blurple (laptop value rankings)
+COLOR_RANKED_PREBUILT = 0x3B82F6 # blue (prebuilt desktop value rankings)
+COLOR_DIGEST = 0x9B59B6          # purple (multi-deal scan overview)
 
 # Display names per retailer key.
 RETAILER_DISPLAY = {
@@ -35,8 +41,25 @@ RETAILER_DISPLAY = {
     "redflagdeals": "RedFlagDeals",
     "visions_ca": "Visions Electronics",
     "bestbuy_prebuilts": "Best Buy CA",
+    "newegg_prebuilts": "Newegg CA",
     "walmart_prebuilts": "Walmart CA",
+    "canadacomputers_prebuilts": "Canada Computers",
+    "lenovo_prebuilts": "Lenovo CA",
+    "memoryexpress_prebuilts": "Memory Express",
+    "redflagdeals_prebuilts": "RedFlagDeals",
 }
+
+_RANK_MEDALS = {1: "🥇", 2: "🥈", 3: "🥉"}
+
+_NOISE_PATTERNS = (
+    re.compile(r"\s*[-–—]\s*only at best buy\b", re.IGNORECASE),
+    re.compile(r"\bhigh value performance build\b", re.IGNORECASE),
+    re.compile(r",?\s*\b1-year warranty\b", re.IGNORECASE),
+    re.compile(r",?\s*\bwindows\s*1[01]\s*(?:home|pro)?\b", re.IGNORECASE),
+    re.compile(r",?\s*\bwin\s*1[01]\s*(?:home|pro)?\b", re.IGNORECASE),
+    re.compile(r",?\s*\bkeyboard,\s*mouse\b", re.IGNORECASE),
+    re.compile(r"\s*\(en\)\s*|\s*-\s*en\s*$", re.IGNORECASE),
+)
 
 
 def _stock_label(listing: Listing) -> str:
@@ -46,8 +69,74 @@ def _stock_label(listing: Listing) -> str:
     }.get(listing.availability, "Unverified — check retailer")
 
 
+def _stock_dot(listing: Listing) -> str:
+    return {
+        "in_stock": "🟢",
+        "out_of_stock": "🔴",
+    }.get(listing.availability, "⚪")
+
+
+def _category_icon(product_type: str) -> str:
+    return "🖥️" if product_type == "prebuilt" else "💻"
+
+
+def _category_name(product_type: str, *, plural: bool = False) -> str:
+    if product_type == "prebuilt":
+        return "Prebuilt Desktops" if plural else "Prebuilt Desktop"
+    return "Laptops" if plural else "Laptop"
+
+
 def _format_price(p: Decimal) -> str:
     return f"${p:,.2f} CAD"
+
+
+def _format_price_short(p: Decimal) -> str:
+    if p == p.to_integral_value():
+        return f"${p:,.0f}"
+    return f"${p:,.2f}"
+
+
+def clean_listing_title(title: str, max_len: int = 74) -> str:
+    """Trim repetitive marketplace boilerplate for scannable digest rows."""
+    cleaned = re.sub(r"\s+", " ", (title or "").strip())
+    for pat in _NOISE_PATTERNS:
+        cleaned = pat.sub("", cleaned)
+    cleaned = re.sub(r"\s{2,}", " ", cleaned).strip(" ,;-–—|")
+    if not cleaned:
+        cleaned = (title or "").strip()
+    if len(cleaned) <= max_len:
+        return cleaned
+    clipped = cleaned[: max_len - 1].rsplit(" ", 1)[0].rstrip(" ,;-–—|/")
+    return f"{clipped or cleaned[: max_len - 1]}…"
+
+
+def _display_gpu(gpu: str | None) -> str | None:
+    if not gpu:
+        return None
+    return normalize_gpu(gpu) or gpu
+
+
+def _spec_pills(listing: Listing) -> str:
+    parts: list[str] = []
+    gpu = _display_gpu(listing.gpu)
+    if listing.product_type == "prebuilt":
+        if gpu:
+            parts.append(gpu)
+        parts.append(listing.cpu)
+    else:
+        parts.append(listing.cpu)
+        if gpu:
+            parts.append(gpu)
+    if listing.ram_gb is not None:
+        parts.append(f"{listing.ram_gb}GB")
+    storage = parse_storage_label(listing.title)
+    if storage:
+        parts.append(storage)
+    return " · ".join(parts)
+
+
+def _rank_badge(rank: int) -> str:
+    return _RANK_MEDALS.get(rank, f"`#{rank}`")
 
 
 def build_embed(
@@ -55,23 +144,61 @@ def build_embed(
     reason: str,
     prev_price: Decimal | None,
 ) -> dict:
-    """Build a Discord embed dict for a NEW or DROP alert."""
-    color = COLOR_NEW if reason == "NEW" else COLOR_DROP
+    """Build a polished Discord embed dict for a NEW or DROP deal alert."""
+    is_prebuilt = listing.product_type == "prebuilt"
+    if reason == "DROP":
+        color = COLOR_DROP
+    else:
+        color = COLOR_NEW_PREBUILT if is_prebuilt else COLOR_NEW
+
     retailer_name = RETAILER_DISPLAY.get(listing.retailer, listing.retailer)
+    icon = _category_icon(listing.product_type)
+    cat_label = _category_name(listing.product_type).upper()
 
-    title = f"{listing.cpu} — {_format_price(listing.price_cad)}"
-    if reason == "DROP" and prev_price is not None and prev_price > 0:
-        pct = (prev_price - listing.price_cad) / prev_price * 100
-        title = f"{listing.cpu} — {_format_price(listing.price_cad)} (↓{pct:.1f}%)"
+    fair_val, value_idx, confidence = estimate_fair_value(listing)
+    val_emoji, val_label = value_rating(value_idx)
 
-    fields = [
-        {"name": "Retailer", "value": retailer_name, "inline": True},
-        {"name": "Stock", "value": _stock_label(listing), "inline": True},
+    gpu = _display_gpu(listing.gpu)
+
+    # Headline: GPU-first for prebuilt desktops, CPU-first for laptops.
+    if is_prebuilt and gpu:
+        headline_spec = f"{gpu} · {listing.cpu}"
+    elif gpu:
+        headline_spec = f"{listing.cpu} · {gpu}"
+    else:
+        headline_spec = listing.cpu
+
+    title = f"{headline_spec} — {_format_price(listing.price_cad)}"
+    author_text = f"{icon} {cat_label} · NEW DEAL"
+    drop_callout = ""
+    if reason == "DROP" and prev_price is not None and prev_price > listing.price_cad:
+        savings = prev_price - listing.price_cad
+        pct = savings / prev_price * 100
+        title = f"{headline_spec} — {_format_price(listing.price_cad)} (↓{pct:.1f}%)"
+        author_text = f"{icon} {cat_label} · PRICE DROP (-{pct:.1f}%)"
+        drop_callout = (
+            f"~~{_format_price(prev_price)}~~ → **{_format_price(listing.price_cad)}** "
+            f"(Save **{_format_price(savings)}**)\n"
+        )
+
+    description = (
+        f"{listing.title[:220]}\n\n"
+        f"{drop_callout}"
+        f"{val_emoji} **Value {value_idx}** ({val_label} · Est. {_format_price(fair_val)})"
+    )
+
+    fields: list[dict[str, object]] = [
+        {"name": "CPU", "value": listing.cpu, "inline": True},
     ]
+    if gpu:
+        fields.append({"name": "GPU", "value": gpu, "inline": True})
     if listing.ram_gb:
         fields.append({"name": "RAM", "value": f"{listing.ram_gb} GB", "inline": True})
-    if listing.gpu:
-        fields.append({"name": "GPU", "value": listing.gpu, "inline": True})
+    storage = parse_storage_label(listing.title)
+    if storage:
+        fields.append({"name": "Storage", "value": storage, "inline": True})
+    fields.append({"name": "Retailer", "value": retailer_name, "inline": True})
+    fields.append({"name": "Stock", "value": _stock_label(listing), "inline": True})
     if reason == "DROP" and prev_price is not None:
         fields.append({
             "name": "Was",
@@ -85,14 +212,161 @@ def build_embed(
             "inline": True,
         })
 
-    embed = {
+    embed: dict = {
+        "author": {"name": author_text},
         "title": title,
-        "description": listing.title[:300],
+        "description": description,
         "url": listing.url,
         "color": color,
         "fields": fields,
         "timestamp": listing.retrieved_at.isoformat(),
-        "footer": {"text": f"{reason} · laptop-price-watcher"},
+        "footer": {
+            "text": (
+                f"{reason} · {_category_name(listing.product_type)} · "
+                f"{confidence} confidence · price-watcher"
+            )
+        },
+    }
+    if listing.image_url:
+        embed["thumbnail"] = {"url": listing.image_url}
+    return embed
+
+
+def build_alert_digest_embed(
+    alerts: Sequence[tuple[Listing, str, Decimal | None]],
+) -> dict:
+    """Build a single quick-scan summary card prepended to multi-alert runs."""
+    laptops = [item for item in alerts if item[0].product_type == "laptop"]
+    prebuilts = [item for item in alerts if item[0].product_type == "prebuilt"]
+
+    parts: list[str] = []
+    if laptops:
+        parts.append(f"{len(laptops)} laptop{'s' if len(laptops) != 1 else ''}")
+    if prebuilts:
+        parts.append(
+            f"{len(prebuilts)} prebuilt desktop{'s' if len(prebuilts) != 1 else ''}"
+        )
+
+    def _format_group(
+        items: Sequence[tuple[Listing, str, Decimal | None]],
+    ) -> list[str]:
+        rows: list[str] = []
+        for listing, reason, prev_price in items[:12]:
+            _, value_idx, _ = estimate_fair_value(listing)
+            val_emoji, _ = value_rating(value_idx)
+            retailer_name = RETAILER_DISPLAY.get(listing.retailer, listing.retailer)
+            tag = "📉" if reason == "DROP" else "🆕"
+            drop_str = ""
+            if reason == "DROP" and prev_price is not None and prev_price > 0:
+                pct = (prev_price - listing.price_cad) / prev_price * 100
+                drop_str = f" (-{pct:.0f}%)"
+            short = clean_listing_title(listing.title, max_len=58)
+            rows.append(
+                f"{tag} [{short}]({listing.url})\n"
+                f"　**{_format_price_short(listing.price_cad)}**{drop_str} · "
+                f"`{_spec_pills(listing)}` · {val_emoji} {value_idx} · "
+                f"{retailer_name} {_stock_dot(listing)}"
+            )
+        if len(items) > 12:
+            rows.append(f"…and {len(items) - 12} more in the cards below.")
+        return rows
+
+    sections: list[str] = []
+    if laptops:
+        sections.append("**💻 Laptops**\n" + "\n".join(_format_group(laptops)))
+    if prebuilts:
+        sections.append(
+            "**🖥️ Prebuilt Desktops**\n" + "\n".join(_format_group(prebuilts))
+        )
+
+    return {
+        "author": {"name": "🔔 PRICE-WATCHER SCAN SUMMARY"},
+        "title": f"{len(alerts)} New Deals & Drops ({' · '.join(parts)})",
+        "description": "\n\n".join(sections)[:4000],
+        "color": COLOR_DIGEST,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "footer": {
+            "text": "🟢 In stock (last scan) · ⚪ Check retailer · Detailed cards follow below"
+        },
+    }
+
+
+def _build_ranked_card(
+    deal: RankedDeal,
+    rank: int,
+    total: int,
+    product_type: str,
+) -> dict:
+    listing = deal.listing
+    kind = "Laptop" if product_type == "laptop" else "Prebuilt"
+    icon = _category_icon(product_type)
+    color = COLOR_RANKED_PREBUILT if product_type == "prebuilt" else COLOR_RANKED
+    retailer_name = RETAILER_DISPLAY.get(listing.retailer, listing.retailer)
+    val_emoji, val_label = value_rating(deal.value_index)
+    medal = _RANK_MEDALS.get(rank, f"#{rank}")
+
+    delta = deal.fair_value_cad - listing.price_cad
+    if delta >= 0:
+        delta_text = f"+{_format_price_short(delta)} est. value margin"
+    else:
+        delta_text = f"{_format_price_short(abs(delta))} above component est."
+
+    description = (
+        f"{val_emoji} **Value {deal.value_index}** — {val_label} ({delta_text})\n\n"
+        f"{listing.title[:240]}"
+    )
+
+    fields: list[dict[str, object]] = [
+        {
+            "name": "Value index",
+            "value": f"{val_emoji} **{deal.value_index}**",
+            "inline": True,
+        },
+        {
+            "name": "Component estimate",
+            "value": _format_price(deal.fair_value_cad),
+            "inline": True,
+        },
+        {"name": "CPU", "value": listing.cpu, "inline": True},
+    ]
+    gpu = _display_gpu(listing.gpu)
+    if gpu:
+        fields.append({"name": "GPU", "value": gpu, "inline": True})
+    if listing.ram_gb is not None:
+        fields.append({
+            "name": "RAM", "value": f"{listing.ram_gb} GB", "inline": True,
+        })
+    storage = parse_storage_label(listing.title)
+    if storage:
+        fields.append({"name": "Storage", "value": storage, "inline": True})
+    fields.append({"name": "Retailer", "value": retailer_name, "inline": True})
+    fields.append({"name": "Stock", "value": _stock_label(listing), "inline": True})
+    if listing.condition != "new":
+        fields.append({
+            "name": "Condition",
+            "value": listing.condition.replace("_", " ").title(),
+            "inline": True,
+        })
+
+    embed: dict = {
+        "author": {
+            "name": (
+                f"{medal} RANK {rank} OF {total} · "
+                f"{icon} TOP {_category_name(product_type, plural=True).upper()}"
+            )
+        },
+        "title": f"#{rank} {kind} value — {_format_price(listing.price_cad)}",
+        "description": description,
+        "url": listing.url,
+        "color": color,
+        "fields": fields,
+        "timestamp": listing.retrieved_at.isoformat(),
+        "footer": {
+            "text": (
+                f"Top {kind.lower()} deals · {deal.confidence} confidence · "
+                "value = estimated hardware value / price"
+            )
+        },
     }
     if listing.image_url:
         embed["thumbnail"] = {"url": listing.image_url}
@@ -108,58 +382,106 @@ def build_ranking_embeds(
     ``ranked`` is best-first. Discord displays embeds top-to-bottom, so #10 is
     deliberately emitted first and #1 last (closest to the newest content).
     """
-    kind = "Laptop" if product_type == "laptop" else "Prebuilt"
-    embeds: list[dict] = []
-    numbered = list(enumerate(ranked[:10], start=1))
-    for rank, deal in reversed(numbered):
+    trimmed = ranked[:10]
+    total = len(trimmed)
+    numbered = list(enumerate(trimmed, start=1))
+    return [
+        _build_ranked_card(deal, rank, total, product_type)
+        for rank, deal in reversed(numbered)
+    ]
+
+
+def build_digest_embeds(
+    ranked: list[RankedDeal],
+    product_type: str,
+    *,
+    spotlight_count: int = 3,
+    max_price_cad: Decimal = Decimal("3000"),
+) -> list[dict]:
+    """Build a scannable best-first daily digest: 1 Top-10 table + Top N cards.
+
+    Fits comfortably in a single Discord webhook message (<= 4 embeds for the
+    default spotlight_count=3) so users can compare all 10 deals at a glance
+    without scrolling through 20 giant cards.
+    """
+    trimmed = ranked[:10]
+    if not trimmed:
+        return []
+
+    total = len(trimmed)
+    icon = _category_icon(product_type)
+    plural = _category_name(product_type, plural=True)
+    color = COLOR_RANKED_PREBUILT if product_type == "prebuilt" else COLOR_RANKED
+
+    lines: list[str] = []
+    for rank, deal in enumerate(trimmed, start=1):
         listing = deal.listing
         retailer_name = RETAILER_DISPLAY.get(listing.retailer, listing.retailer)
-        fields = [
-            {
-                "name": "Value index",
-                "value": f"**{deal.value_index}**",
-                "inline": True,
-            },
-            {
-                "name": "Component estimate",
-                "value": _format_price(deal.fair_value_cad),
-                "inline": True,
-            },
-            {"name": "CPU", "value": listing.cpu, "inline": True},
-        ]
-        if listing.ram_gb is not None:
-            fields.append({
-                "name": "RAM", "value": f"{listing.ram_gb} GB", "inline": True,
-            })
-        if listing.gpu:
-            fields.append({"name": "GPU", "value": listing.gpu, "inline": True})
-        fields.append({"name": "Retailer", "value": retailer_name, "inline": True})
-        fields.append({"name": "Stock", "value": _stock_label(listing), "inline": True})
-        if listing.condition != "new":
-            fields.append({
-                "name": "Condition",
-                "value": listing.condition.replace("_", " ").title(),
-                "inline": True,
-            })
+        val_emoji, _ = value_rating(deal.value_index)
+        short = clean_listing_title(listing.title, max_len=66)
+        cond = (
+            f" · *{listing.condition.replace('_', ' ').title()}*"
+            if listing.condition != "new"
+            else ""
+        )
+        lines.append(
+            f"{_rank_badge(rank)} **[{short}]({listing.url})**\n"
+            f"　**{_format_price_short(listing.price_cad)}** · "
+            f"`{_spec_pills(listing)}` · "
+            f"{val_emoji} **{deal.value_index}** (Est. {_format_price_short(deal.fair_value_cad)}) · "
+            f"{retailer_name} {_stock_dot(listing)}{cond}"
+        )
 
-        embed = {
-            "title": f"#{rank} {kind} value — {_format_price(listing.price_cad)}",
-            "description": listing.title[:300],
-            "url": listing.url,
-            "color": COLOR_RANKED,
-            "fields": fields,
-            "timestamp": listing.retrieved_at.isoformat(),
-            "footer": {
-                "text": (
-                    f"Top {kind.lower()} deals · {deal.confidence} confidence · "
-                    "value = estimated hardware value / price"
-                )
-            },
-        }
-        if listing.image_url:
-            embed["thumbnail"] = {"url": listing.image_url}
-        embeds.append(embed)
+    spotlights = max(0, min(spotlight_count, total, 9))
+    footer_note = (
+        f" · Top {spotlights} spotlight card{'s' if spotlights != 1 else ''} below"
+        if spotlights
+        else ""
+    )
+    overview = {
+        "author": {
+            "name": f"DAILY DEAL DIGEST · UNDER {_format_price_short(max_price_cad)} CAD"
+        },
+        "title": f"{icon} Top {total} {plural} — Best Value Leaderboard",
+        "description": "\n\n".join(lines)[:4000],
+        "color": color,
+        "timestamp": datetime.now(timezone.utc).isoformat(),
+        "footer": {
+            "text": (
+                "🟢 In stock (last scan) · ⚪ Check retailer · "
+                f"Value = est. hardware / price × 100{footer_note}"
+            )
+        },
+    }
+
+    embeds = [overview]
+    for rank, deal in enumerate(trimmed[:spotlights], start=1):
+        embeds.append(_build_ranked_card(deal, rank, total, product_type))
     return embeds
+
+
+def format_terminal_digest(ranked: list[RankedDeal], product_type: str) -> str:
+    """Format a compact, readable CLI table for ``watcher.py --digest-preview``."""
+    plural = _category_name(product_type, plural=True)
+    if not ranked:
+        return f"=== Top {plural} ===\n  (no current listings in freshness window)\n"
+
+    lines = [f"=== Top {len(ranked)} {plural} (Best Value First) ==="]
+    for rank, deal in enumerate(ranked, start=1):
+        listing = deal.listing
+        retailer_name = RETAILER_DISPLAY.get(listing.retailer, listing.retailer)
+        stock_tag = {
+            "in_stock": "IN STOCK",
+            "out_of_stock": "OOS",
+        }.get(listing.availability, "CHECK")
+        short = clean_listing_title(listing.title, max_len=64)
+        lines.append(
+            f"  #{rank:2d} | {deal.value_index:>5} (est {_format_price_short(deal.fair_value_cad):>6}) "
+            f"| {_format_price_short(listing.price_cad):>7} | {stock_tag:<8} | {retailer_name:<16} "
+            f"| {_spec_pills(listing)}"
+        )
+        lines.append(f"      {short}  <{listing.url}>")
+    return "\n".join(lines) + "\n"
 
 
 def post(webhook_url: str, embeds: list[dict]) -> None:
@@ -196,8 +518,8 @@ def build_summary_embed(
         "description": (
             f"Showing first **{shown_count}** alerts above; **{suppressed_count}** "
             "more matches are stored in state.db but not posted to keep the "
-            "channel readable. Tighten the tier ceiling for the noisy CPU "
-            "or set `max_alerts_per_retailer` in `config.yaml`."
+            "channel readable. Tighten the tier ceiling for the noisy tier "
+            "or adjust `max_alerts_per_retailer` in `config.yaml`."
         ),
         "color": COLOR_ERROR,
         "timestamp": datetime.now(timezone.utc).isoformat(),
@@ -212,7 +534,7 @@ def post_error(webhook_url: str, retailer: str, message: str) -> None:
         "description": message[:1500],
         "color": COLOR_ERROR,
         "timestamp": datetime.now(timezone.utc).isoformat(),
-        "footer": {"text": "laptop-price-watcher"},
+        "footer": {"text": "price-watcher"},
     }
     post(webhook_url, [embed])
 
@@ -222,8 +544,10 @@ def post_error(webhook_url: str, retailer: str, message: str) -> None:
 
 def _cli() -> int:
     parser = argparse.ArgumentParser(description="Discord notifier smoke test")
-    parser.add_argument("--test", action="store_true",
-                        help="Post a hardcoded test embed to the configured webhook")
+    parser.add_argument(
+        "--test", action="store_true",
+        help="Post sample laptop + prebuilt embeds to the configured webhook",
+    )
     args = parser.parse_args()
 
     load_dotenv()
@@ -233,21 +557,43 @@ def _cli() -> int:
         return 1
 
     if args.test:
-        sample = Listing(
+        sample_laptop = Listing(
             retailer="newegg_ca",
             sku="TEST-001",
             url="https://www.newegg.ca/",
-            title="TEST — Sample gaming laptop with Ryzen 9 8945HX, 32GB DDR5, RTX 4080",
+            title="TEST — Sample gaming laptop with Ryzen 9 8945HX, 32GB DDR5, 1TB SSD, RTX 4080",
             cpu="8945HX",
             ram_gb=32,
             gpu="RTX 4080",
             price_cad=Decimal("1799.00"),
             image_url=None,
             condition="new",
+            availability="in_stock",
         )
-        embed = build_embed(sample, "NEW", None)
-        post(url, [embed])
-        print("Posted test embed. Check your Discord channel.")
+        sample_prebuilt = Listing(
+            retailer="bestbuy_prebuilts",
+            sku="TEST-PC-001",
+            url="https://www.bestbuy.ca/",
+            title="TEST — Lenovo Legion Tower 5i Desktop RTX 5070, Ryzen 7 7800X3D, 32GB DDR5, 2TB SSD",
+            cpu="7800X3D",
+            ram_gb=32,
+            gpu="RTX 5070",
+            price_cad=Decimal("1899.00"),
+            image_url=None,
+            condition="new",
+            product_type="prebuilt",
+            availability="in_stock",
+        )
+        embeds = [
+            build_alert_digest_embed([
+                (sample_laptop, "NEW", None),
+                (sample_prebuilt, "DROP", Decimal("2199.00")),
+            ]),
+            build_embed(sample_laptop, "NEW", None),
+            build_embed(sample_prebuilt, "DROP", Decimal("2199.00")),
+        ]
+        post(url, embeds)
+        print("Posted test digest + laptop + prebuilt embeds. Check your Discord channel.")
         return 0
 
     parser.print_help()

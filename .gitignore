@@ -11,3 +11,6 @@ venv/
 Thumbs.db
 .idea/
 .vscode/
+buyram_state.json
+buyram_events.jsonl
+buyram_monitor.log

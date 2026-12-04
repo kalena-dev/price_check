@@ -1,6 +1,7 @@
 # laptop-price-watcher config
-# Tier ceilings — every CPU in a tier inherits the tier's max_price_cad.
-# Add or remove CPUs/tiers freely. Canonical CPU strings come from retailers/_normalize.py.
+# Tier ceilings — every CPU (laptops) or GPU (prebuilts) in a tier inherits
+# the tier's max_price_cad. Canonical strings come from retailers/_normalize.py
+# and retailers/_components.py.
 
 watch_tiers:
   # Top of the line — current-gen flagships, $3000+ MSRP territory.
@@ -115,8 +116,53 @@ watch_tiers:
       - "13700H"
       - "13620H"
 
+# Prebuilt gaming desktop NEW/DROP alert tiers (anchored on discrete GPU).
+# Listings must also have a modern desktop CPU (Ryzen 5000+, Intel 12th+, or
+# Core Ultra 200+) when prebuilt_require_modern_cpu is true.
+prebuilt_watch_tiers:
+  flagship:
+    max_price_cad: 3200
+    gpus:
+      - "RTX 5090"
+      - "RTX 5080"
+      - "RTX 4090"
+      - "RTX 4080 Super"
+      - "RTX 4080"
+
+  high:
+    max_price_cad: 2500
+    gpus:
+      - "RTX 5070 Ti"
+      - "RTX 4070 Ti Super"
+      - "RX 9070 XT"
+      - "RX 7900 XTX"
+
+  mid_high:
+    max_price_cad: 2000
+    gpus:
+      - "RTX 5070"
+      - "RTX 4070 Ti"
+      - "RTX 4070 Super"
+      - "RX 9070"
+      - "RX 7900 XT"
+
+  mid:
+    max_price_cad: 1550
+    gpus:
+      - "RTX 5060 Ti"
+      - "RTX 5060"
+      - "RTX 4070"
+      - "RTX 4060 Ti"
+      - "RX 9060 XT"
+      - "RX 7800 XT"
+      - "RX 7700 XT"
+
+# Require a modern desktop CPU for prebuilt NEW/DROP alerts (keeps legacy
+# i7-6700 / i5-8400 marketplace towers out of your alerts).
+prebuilt_require_modern_cpu: true
+
 retailers:
-  - bestbuy_ca         # public paginated search + product-spec enrichment
+  - bestbuy_ca         # public paginated search + batch live stock + detail specs
   - newegg_ca
   - canadacomputers    # JS-rendered; usually empty without Playwright
   - memoryexpress      # Cloudflare challenge; almost always skips
@@ -126,19 +172,28 @@ retailers:
   - redflagdeals       # community-curated CA deals across all retailers
   - visions_ca         # Playwright + stealth (gaming-laptops category)
 
-# Gaming desktop/prebuilt sources. These feed the value ranking and do not use
-# the laptop CPU alert ceilings above.
+# Gaming desktop/prebuilt sources — feed BOTH NEW/DROP alerts (via
+# prebuilt_watch_tiers above) AND daily value rankings.
 prebuilt_retailers:
-  - bestbuy_prebuilts
-  - walmart_prebuilts
+  - bestbuy_prebuilts        # Best Buy CA gaming desktops + live batch stock
+  - newegg_prebuilts         # Newegg CA gaming desktops (embedded JSON)
+  - walmart_prebuilts        # Walmart CA gaming desktops (embedded JSON)
+  - canadacomputers_prebuilts # Canada Computers gaming desktops
+  - lenovo_prebuilts         # Lenovo CA Legion Tower & LOQ Tower (Playwright)
+  - memoryexpress_prebuilts  # Memory Express DesktopGaming (graceful skip on CF)
+  - redflagdeals_prebuilts   # Community-curated desktop deals (Costco, Dell, etc.)
 
-# One interactive Discord menu per UTC day (persistent bot + DISCORD_CHANNEL_ID).
-# Use presentation: stack only for the legacy webhook multi-embed rankings.
+# Daily value ranking presentation:
+#   digest — (default for webhook bot) clean Top-10 leaderboard + Top 3 spotlight
+#            cards per category (Laptops + Prebuilt Desktops), posted via webhook.
+#   stack  — legacy multi-embed stack (#10 to #1) via webhook.
+#   menu   — disables webhook daily rankings (use only with persistent discord_bot.py).
 ranking:
-  presentation: menu
+  presentation: digest
   post_daily: true
   laptop_limit: 10
   prebuilt_limit: 10
+  spotlight_count: 3
   max_price_cad: 3000
   max_age_hours: 36
 

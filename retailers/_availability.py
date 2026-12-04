@@ -35,6 +35,8 @@ _OUT_OF_STOCK_VALUES = {
     "notavailableonline",
     "outofstock",
     "soldout",
+    "soldoutinstore",
+    "soldoutonline",
     "temporarilyoutofstock",
     "temporarilyunavailable",
     "unavailable",
@@ -363,3 +365,77 @@ def bestbuy_availability(
     if detail_availability != "unknown":
         return detail_availability
     return _bestbuy_source_availability(product)
+
+
+BESTBUY_AVAILABILITY_URL = "https://www.bestbuy.ca/ecomm-api/availability/products"
+BESTBUY_AVAILABILITY_ACCEPT = "application/vnd.bestbuy.standardproduct.v1+json"
+
+
+def parse_bestbuy_ecomm_availability(entry: object) -> Availability:
+    """Parse one item from Best Buy CA's batch ``/ecomm-api/availability/products``."""
+    if not isinstance(entry, Mapping):
+        return "unknown"
+    shipping = entry.get("shipping")
+    pickup = entry.get("pickup")
+    channels = [c for c in (shipping, pickup) if isinstance(c, Mapping)]
+    if not channels:
+        return "unknown"
+
+    states: list[Availability] = []
+    for channel in channels:
+        if channel.get("purchasable") is True:
+            return "in_stock"
+        status = parse_availability(channel.get("status"))
+        if status == "in_stock":
+            return "in_stock"
+        if status == "out_of_stock" or channel.get("purchasable") is False:
+            states.append("out_of_stock")
+    if states and all(s == "out_of_stock" for s in states):
+        return "out_of_stock"
+    return "unknown"
+
+
+def fetch_bestbuy_batch_availability(
+    client,
+    skus: Iterable[str],
+    *,
+    batch_size: int = 25,
+) -> dict[str, Availability]:
+    """Fetch live online/pickup stock for Best Buy CA SKUs in batches.
+
+    Fails softly per batch (leaving SKUs unmapped -> callers keep fallback) so
+    a transient availability-API hiccup never breaks a full search run.
+    """
+    unique = list(dict.fromkeys(str(s).strip() for s in skus if str(s).strip()))
+    results: dict[str, Availability] = {}
+    for start in range(0, len(unique), batch_size):
+        chunk = unique[start:start + batch_size]
+        try:
+            resp = client.get(
+                BESTBUY_AVAILABILITY_URL,
+                params={
+                    "accept": BESTBUY_AVAILABILITY_ACCEPT,
+                    "skus": "|".join(chunk),
+                },
+            )
+        except Exception:
+            continue
+        if getattr(resp, "status_code", None) != 200:
+            continue
+        try:
+            payload = resp.json()
+        except Exception:
+            continue
+        entries = payload.get("availabilities") if isinstance(payload, Mapping) else None
+        if not isinstance(entries, list):
+            continue
+        for entry in entries:
+            if not isinstance(entry, Mapping):
+                continue
+            sku = str(entry.get("sku") or "").strip()
+            if not sku:
+                continue
+            avail = parse_bestbuy_ecomm_availability(entry)
+            if avail != "unknown":
+                results[sku] = avail
+    return results

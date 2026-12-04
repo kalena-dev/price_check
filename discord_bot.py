@@ -21,7 +21,11 @@ from discord import app_commands
 from discord.ext import tasks
 from dotenv import load_dotenv
 
-from notifier.discord import COLOR_RANKED, build_ranking_embeds
+from notifier.discord import (
+    COLOR_RANKED,
+    build_digest_embeds,
+    build_ranking_embeds,
+)
 from ranking import RankedDeal, rank_listings
 from store.sqlite import Store
 
@@ -385,6 +389,37 @@ async def laptops(interaction: discord.Interaction) -> None:
 @bot.tree.command(name="prebuilts", description="Browse the current top prebuilt PC values")
 async def prebuilts(interaction: discord.Interaction) -> None:
     await _send_ranking(interaction, "prebuilt")
+
+
+@bot.tree.command(name="digest", description="Quick-compare Top 10 laptops and prebuilt desktops at a glance")
+async def digest(interaction: discord.Interaction) -> None:
+    await interaction.response.defer(thinking=True)
+    try:
+        laptop_ranked, prebuilt_ranked = await asyncio.gather(
+            asyncio.to_thread(_current_ranking, "laptop"),
+            asyncio.to_thread(_current_ranking, "prebuilt"),
+        )
+        embeds: list[discord.Embed] = []
+        if laptop_ranked:
+            embeds.append(
+                discord.Embed.from_dict(
+                    build_digest_embeds(laptop_ranked, "laptop", spotlight_count=0)[0]
+                )
+            )
+        if prebuilt_ranked:
+            embeds.append(
+                discord.Embed.from_dict(
+                    build_digest_embeds(prebuilt_ranked, "prebuilt", spotlight_count=0)[0]
+                )
+            )
+        if not embeds:
+            await interaction.followup.send(
+                "No current laptop or prebuilt desktop deals under $3,000 CAD in the freshness window."
+            )
+            return
+        await interaction.followup.send(embeds=embeds)
+    except Exception as exc:
+        await _send_interaction_error(interaction, "digest", exc)
 
 
 def main() -> None:
