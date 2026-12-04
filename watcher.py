@@ -28,7 +28,7 @@ import yaml
 from dotenv import load_dotenv
 
 from notifier import discord as notifier
-from ranking import rank_listings
+from ranking import digest_snapshot, rank_listings
 from retailers._components import is_modern_desktop_cpu, normalize_gpu
 from retailers.base import (
     Listing,
@@ -479,54 +479,66 @@ def run(args: argparse.Namespace) -> int:
             max_price_cad=max_print_price,
             limit=prebuilt_limit,
         )
-        should_post = bool(ranking_config.get("post_each_cycle", False))
-        if (
-            not should_post
-            and ranking_config.get("post_daily", True)
-            and not args.retailer
-            and (laptop_ranked or prebuilt_ranked)
-        ):
-            should_post = store.claim_daily_ranking()
+        only_on_change = bool(ranking_config.get("only_on_change", True))
+        post_each_cycle = bool(ranking_config.get("post_each_cycle", False))
+        post_daily = bool(ranking_config.get("post_daily", True))
+        posted_categories: dict[str, int] = {}
 
-        if should_post:
+        for product_type, ranked in (
+            ("laptop", laptop_ranked),
+            ("prebuilt", prebuilt_ranked),
+        ):
+            if not ranked:
+                continue
+            snapshot = digest_snapshot(ranked)
+            prev_snapshot = store.get_digest_snapshot(product_type)
+            changed = prev_snapshot is None or snapshot != prev_snapshot
+            if only_on_change and not changed:
+                log.info(
+                    "skipping %s %s: Top %d unchanged since last digest",
+                    product_type, presentation, len(ranked),
+                )
+                continue
+
+            due = post_each_cycle or (
+                post_daily
+                and not args.retailer
+                and store.daily_ranking_due(product_type=product_type)
+            )
+            if not due:
+                log.info(
+                    "skipping %s %s: already posted today",
+                    product_type, presentation,
+                )
+                continue
+
             if presentation == "digest":
-                if laptop_ranked:
-                    notifier.post(
-                        webhook_url,
-                        notifier.build_digest_embeds(
-                            laptop_ranked,
-                            "laptop",
-                            spotlight_count=spotlight_count,
-                            max_price_cad=max_print_price,
-                        ),
-                    )
-                if prebuilt_ranked:
-                    notifier.post(
-                        webhook_url,
-                        notifier.build_digest_embeds(
-                            prebuilt_ranked,
-                            "prebuilt",
-                            spotlight_count=spotlight_count,
-                            max_price_cad=max_print_price,
-                        ),
-                    )
+                embeds = notifier.build_digest_embeds(
+                    ranked,
+                    product_type,
+                    spotlight_count=spotlight_count,
+                    max_price_cad=max_print_price,
+                    prev_snapshot=prev_snapshot,
+                )
             else:
-                if laptop_ranked:
-                    notifier.post(
-                        webhook_url,
-                        notifier.build_ranking_embeds(laptop_ranked, "laptop"),
-                    )
-                if prebuilt_ranked:
-                    notifier.post(
-                        webhook_url,
-                        notifier.build_ranking_embeds(prebuilt_ranked, "prebuilt"),
-                    )
+                embeds = notifier.build_ranking_embeds(ranked, product_type)
+
+            sent = notifier.post(webhook_url, embeds)
+            if sent is not False:
+                store.save_digest_snapshot(product_type, snapshot)
+                if post_daily and not post_each_cycle:
+                    store.mark_daily_ranking(product_type=product_type)
+                posted_categories[product_type] = len(ranked)
+
+        if posted_categories:
             log.info(
-                "posted daily %s rankings: %d laptops, %d prebuilts",
-                presentation, len(laptop_ranked), len(prebuilt_ranked),
+                "posted %s rankings: %d laptops, %d prebuilts",
+                presentation,
+                posted_categories.get("laptop", 0),
+                posted_categories.get("prebuilt", 0),
             )
         else:
-            log.info("automatic value ranking is not due; skipping this cycle")
+            log.info("no value ranking updates due or changed; skipping this cycle")
 
     if store is not None:
         store.close()

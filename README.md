@@ -7,7 +7,7 @@ Retailer coverage includes Best Buy CA (with live batch stock checks), Newegg CA
 ## Watched tiers
 
 - **Laptops (`watch_tiers`)**: four CPU tiers covering Intel Core Ultra/Core HX, AMD Ryzen HX / Ryzen AI, and Apple M3/M4/M5 Pro/Max chips. Snapdragon processors are excluded.
-- **Prebuilt Desktops (`prebuilt_watch_tiers`)**: four GPU tiers covering RTX 5090/5080/5070 Ti/5070/5060 Ti/5060, RTX 40-series, and Radeon RX 9070 XT/9070/9060 XT/7900/7800/7700 builds, paired with modern desktop CPUs (`prebuilt_require_modern_cpu: true` filters out legacy i7-6700/i5-8400 marketplace towers).
+- **Prebuilt Desktops (`prebuilt_watch_tiers`)**: five GPU tiers covering RTX 5090/5080/5070 Ti/5070/5060 Ti/5060, RTX 40-series, and Radeon RX 9070 XT/9070/9060 XT/7900/7800/7700 builds, paired with modern desktop CPUs (`prebuilt_require_modern_cpu: true` filters out legacy i7-6700/i5-8400 marketplace towers).
 
 See `config.yaml` for the canonical allowlists and CAD price ceilings.
 
@@ -62,9 +62,9 @@ python watcher.py --once                                             # refresh c
 
 ## Daily value digest & UX
 
-By default (`ranking.presentation: digest`), the regular webhook posts one compact, easy-to-scan message per category (**Laptops** and **Prebuilt Desktops**, up to 10 each, ≤ $3,000 CAD) once per UTC day:
+By default (`ranking.presentation: digest`, `only_on_change: true`), the regular webhook posts one compact, easy-to-scan message per category (**Laptops** and **Prebuilt Desktops**, up to 10 each, ≤ $3,000 CAD) at most once per UTC day — and **only when that category's Top 10 actually changed** since the last posted digest:
 
-- **Top-10 Quick-Compare Leaderboard** (`#1` best-first) with medals, clickable titles, CAD price, compact specs (`CPU · GPU · RAM · Storage`), value score, retailer, and stock indicator (`🟢` verified in stock / `⚪` check retailer).
+- **Top-10 Quick-Compare Leaderboard** (`#1` best-first) with medals, inline change callouts (`✨ What's new`, `🆕` new Top-10 entries, `📉`/`📈` price moves, `▲`/`▼` rank shifts), clickable titles, CAD price, compact specs (`CPU · GPU · RAM · Storage`), value score, retailer, and stock indicator (`🟢` verified in stock / `⚪` check retailer).
 - **Top 3 Spotlight Cards** (`ranking.spotlight_count: 3`) with thumbnails, estimated hardware value margin, and full spec fields.
 - Multi-alert cycles also prepend a **Quick-Scan Overview** embed grouping new laptop and prebuilt alerts at the top before the detailed cards.
 

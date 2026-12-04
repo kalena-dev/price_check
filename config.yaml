@@ -121,7 +121,7 @@ watch_tiers:
 # Core Ultra 200+) when prebuilt_require_modern_cpu is true.
 prebuilt_watch_tiers:
   flagship:
-    max_price_cad: 3200
+    max_price_cad: 4350
     gpus:
       - "RTX 5090"
       - "RTX 5080"
@@ -130,7 +130,7 @@ prebuilt_watch_tiers:
       - "RTX 4080"
 
   high:
-    max_price_cad: 2500
+    max_price_cad: 2900
     gpus:
       - "RTX 5070 Ti"
       - "RTX 4070 Ti Super"
@@ -138,7 +138,7 @@ prebuilt_watch_tiers:
       - "RX 7900 XTX"
 
   mid_high:
-    max_price_cad: 2000
+    max_price_cad: 2700
     gpus:
       - "RTX 5070"
       - "RTX 4070 Ti"
@@ -146,15 +146,19 @@ prebuilt_watch_tiers:
       - "RX 9070"
       - "RX 7900 XT"
 
-  mid:
-    max_price_cad: 1550
+  mid_plus:
+    max_price_cad: 1750
     gpus:
       - "RTX 5060 Ti"
-      - "RTX 5060"
       - "RTX 4070"
-      - "RTX 4060 Ti"
       - "RX 9060 XT"
       - "RX 7800 XT"
+
+  mid:
+    max_price_cad: 1650
+    gpus:
+      - "RTX 5060"
+      - "RTX 4060 Ti"
       - "RX 7700 XT"
 
 # Require a modern desktop CPU for prebuilt NEW/DROP alerts (keeps legacy
@@ -188,9 +192,12 @@ prebuilt_retailers:
 #            cards per category (Laptops + Prebuilt Desktops), posted via webhook.
 #   stack  — legacy multi-embed stack (#10 to #1) via webhook.
 #   menu   — disables webhook daily rankings (use only with persistent discord_bot.py).
+# With only_on_change: true, each device's Top-10 digest is skipped whenever
+# nothing in its Top 10 changed since the last posted digest.
 ranking:
   presentation: digest
   post_daily: true
+  only_on_change: true
   laptop_limit: 10
   prebuilt_limit: 10
   spotlight_count: 3

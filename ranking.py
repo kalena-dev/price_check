@@ -15,7 +15,7 @@ from __future__ import annotations
 import re
 from dataclasses import dataclass
 from decimal import Decimal
-from typing import Iterable
+from typing import Iterable, Sequence
 
 from retailers._components import is_modern_desktop_cpu, normalize_gpu
 from retailers.base import Listing
@@ -250,7 +250,29 @@ def rank_listings(
         ranked.append(RankedDeal(listing, fair, index, confidence))
 
     ranked.sort(
-        key=lambda deal: (deal.value_index, -deal.listing.price_cad),
-        reverse=True,
+        key=lambda deal: (
+            -deal.value_index,
+            deal.listing.price_cad,
+            deal.listing.retailer,
+            deal.listing.sku,
+        )
     )
     return ranked[:max(0, limit)]
+
+
+def digest_snapshot(ranked: Sequence[RankedDeal]) -> list[dict[str, str]]:
+    """Build a stable, JSON-serializable snapshot of a Top-N leaderboard.
+
+    Used to skip posting unchanged deal digests and to highlight new entries,
+    price moves, and rank changes when a digest updates.
+    """
+    return [
+        {
+            "retailer": deal.listing.retailer,
+            "sku": deal.listing.sku,
+            "price_cad": f"{deal.listing.price_cad:.2f}",
+            "availability": deal.listing.availability,
+            "condition": deal.listing.condition,
+        }
+        for deal in ranked
+    ]

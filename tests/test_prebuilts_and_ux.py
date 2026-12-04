@@ -17,7 +17,7 @@ from notifier.discord import (
     build_embed,
     clean_listing_title,
 )
-from ranking import estimate_fair_value, rank_listings, value_rating
+from ranking import digest_snapshot, estimate_fair_value, rank_listings, value_rating
 from retailers._availability import (
     fetch_bestbuy_batch_availability,
     parse_bestbuy_ecomm_availability,
@@ -288,6 +288,133 @@ def test_watcher_fires_prebuilt_alerts_and_posts_daily_digest(tmp_path, monkeypa
     assert "Top 2 Prebuilt Desktops" in posted[1][0]["title"]
     with Store(db) as store:
         assert not store.daily_ranking_due()
+        assert store.get_digest_snapshot("prebuilt") is not None
+
+
+def test_digest_skips_unchanged_and_highlights_whats_new_per_device(tmp_path, monkeypatch) -> None:
+    laptop_a = Listing(
+        retailer="bestbuy_ca", sku="LAP1", url="https://example.com/lap1",
+        title="ASUS ROG Strix 16 Ryzen 9 8945HX RTX 5070 32GB 1TB SSD",
+        cpu="8945HX", ram_gb=32, gpu="RTX 5070", price_cad=Decimal("1999.00"),
+        image_url=None, condition="new", product_type="laptop", availability="in_stock",
+    )
+    laptop_b = Listing(
+        retailer="bestbuy_ca", sku="LAP2", url="https://example.com/lap2",
+        title="Lenovo Legion 5 16 Ryzen 7 8845HS RTX 5060 16GB 1TB SSD",
+        cpu="8845HS", ram_gb=16, gpu="RTX 5060", price_cad=Decimal("1499.00"),
+        image_url=None, condition="new", product_type="laptop", availability="in_stock",
+    )
+    pc_a = _prebuilt("PC1", "1899", cpu="7800X3D", gpu="RTX 5070")
+
+    current_laptops = [laptop_a]
+    current_prebuilts = [pc_a]
+
+    class FakeRetailer:
+        def __init__(self, kind: str):
+            self.kind = kind
+
+        def search(self, _):
+            return list(current_laptops if self.kind == "laptop" else current_prebuilts)
+
+    monkeypatch.setattr(watcher, "load_config", lambda _: {
+        "watch_tiers": {"mid": {"max_price_cad": 1400, "cpus": ["8845HS", "8945HX"]}},
+        "prebuilt_watch_tiers": {"mid_high": {"max_price_cad": 1700, "gpus": ["RTX 5070"]}},
+        "prebuilt_require_modern_cpu": True,
+        "retailers": ["bestbuy_ca"],
+        "prebuilt_retailers": ["bestbuy_prebuilts"],
+        "ranking": {
+            "presentation": "digest",
+            "post_daily": True,
+            "only_on_change": True,
+            "spotlight_count": 2,
+        },
+    })
+    monkeypatch.setattr(
+        watcher,
+        "load_retailer",
+        lambda key, _cfg: FakeRetailer("laptop" if key == "bestbuy_ca" else "prebuilt"),
+    )
+    posted: list[list[dict]] = []
+    monkeypatch.setattr(watcher.notifier, "post", lambda _url, embeds: (posted.append(embeds) or True))
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://example.com/webhook")
+
+    db = tmp_path / "change_gated.db"
+    args = argparse.Namespace(
+        config="unused", db=db, retailer=None, dry_run=False, debug=False, digest_preview=False
+    )
+
+    # Run 1: Initial snapshots post for both laptops and prebuilts.
+    assert watcher.run(args) == 0
+    assert len(posted) == 2
+    assert "Top 1 Laptops" in posted[0][0]["title"]
+    assert "Top 1 Prebuilt Desktops" in posted[1][0]["title"]
+
+    # Simulate next UTC day with ZERO changes -> NO digests posted at all!
+    with Store(db) as store:
+        store.mark_daily_ranking("2026-01-01", product_type="laptop")
+        store.mark_daily_ranking("2026-01-01", product_type="prebuilt")
+    posted.clear()
+    assert watcher.run(args) == 0
+    assert posted == []
+
+    # Now ONLY laptops change (laptop_a drops $200 and laptop_b enters Top 10);
+    # prebuilts are unchanged -> ONLY the laptop digest posts, showing what's new!
+    current_laptops = [replace(laptop_a, price_cad=Decimal("1799.00")), laptop_b]
+    assert watcher.run(args) == 0
+    assert len(posted) == 1
+    overview = posted[0][0]
+    assert "Top 2 Laptops" in overview["title"]
+    assert "DEAL DIGEST UPDATE" in overview["author"]["name"]
+    assert "What's new:" in overview["description"]
+    assert "🆕" in overview["description"]
+    assert "📉 -$200" in overview["description"]
+    assert any("🆕 NEW" in e["author"]["name"] or "📉 -$200" in e["author"]["name"] for e in posted[0][1:])
+
+    # Next run same day with unchanged laptops and now prebuilts change ->
+    # prebuilts still hadn't used today's slot so prebuilts posts immediately!
+    current_prebuilts = [replace(pc_a, price_cad=Decimal("1799.00"))]
+    posted.clear()
+    assert watcher.run(args) == 0
+    assert len(posted) == 1
+    assert "Top 1 Prebuilt Desktops" in posted[0][0]["title"]
+    assert "📉 -$100" in posted[0][0]["description"]
+
+
+def test_rank_listings_tie_breaks_deterministically() -> None:
+    a = _prebuilt("SKU-A", "1800", cpu="7800X3D", gpu="RTX 5070")
+    b = _prebuilt("SKU-B", "1800", cpu="7800X3D", gpu="RTX 5070")
+    r1 = digest_snapshot(rank_listings([a, b], product_type="prebuilt"))
+    r2 = digest_snapshot(rank_listings([b, a], product_type="prebuilt"))
+    assert r1 == r2
+    assert [x["sku"] for x in r1] == ["SKU-A", "SKU-B"]
+
+
+def test_failed_webhook_post_does_not_save_snapshot_or_claim_day(tmp_path, monkeypatch) -> None:
+    pc = _prebuilt("PC1", "1899", cpu="7800X3D", gpu="RTX 5070")
+
+    class FakePrebuilts:
+        def search(self, _):
+            return [pc]
+
+    monkeypatch.setattr(watcher, "load_config", lambda _: {
+        "watch_tiers": {"mid": {"max_price_cad": 1400, "cpus": ["8845HS"]}},
+        "prebuilt_watch_tiers": {},
+        "retailers": [],
+        "prebuilt_retailers": ["bestbuy_prebuilts"],
+        "ranking": {"presentation": "digest", "post_daily": True, "only_on_change": True},
+    })
+    monkeypatch.setattr(watcher, "load_retailer", lambda *_: FakePrebuilts())
+    monkeypatch.setattr(watcher.notifier, "post", lambda *_: False)
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://example.com/webhook")
+
+    db = tmp_path / "fail.db"
+    args = argparse.Namespace(
+        config="unused", db=db, retailer=None, dry_run=False, debug=False, digest_preview=False
+    )
+    assert watcher.run(args) == 0
+    with Store(db) as store:
+        assert store.get_digest_snapshot("prebuilt") is None
+        assert store.daily_ranking_due(product_type="prebuilt")
 
 
 def test_buyram_monitor_diffs_restock_price_and_html_changes() -> None:

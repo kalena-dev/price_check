@@ -2,12 +2,13 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal
 from pathlib import Path
-from typing import Literal
+from typing import Literal, Sequence
 
 from retailers.base import Listing
 
@@ -128,31 +129,96 @@ class Store:
         self._record_listing(listing, now)
         self._conn.commit()
 
-    def daily_ranking_due(self, day: str | None = None) -> bool:
+    def _set_metadata(self, key: str, value: str) -> None:
+        self._conn.execute(
+            """
+            INSERT INTO metadata (key, value) VALUES (?, ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+            """,
+            (key, value),
+        )
+
+    def _has_per_device_ranking_days(self) -> bool:
+        row = self._conn.execute(
+            "SELECT 1 FROM metadata WHERE key LIKE 'last_ranking_day:%' LIMIT 1"
+        ).fetchone()
+        return row is not None
+
+    def daily_ranking_due(
+        self,
+        day: str | None = None,
+        *,
+        product_type: str | None = None,
+    ) -> bool:
         """Check the schedule without marking a failed Discord send as posted."""
         day = day or datetime.now(timezone.utc).date().isoformat()
+        if product_type is not None:
+            row = self._conn.execute(
+                "SELECT value FROM metadata WHERE key = ?",
+                (f"last_ranking_day:{product_type}",),
+            ).fetchone()
+            if row is not None:
+                return row[0] != day
+            if self._has_per_device_ranking_days():
+                return True
         row = self._conn.execute(
             "SELECT value FROM metadata WHERE key = 'last_ranking_day'"
         ).fetchone()
         return row is None or row[0] != day
 
-    def claim_daily_ranking(self, day: str | None = None) -> bool:
+    def mark_daily_ranking(
+        self,
+        day: str | None = None,
+        *,
+        product_type: str | None = None,
+    ) -> None:
+        """Record that a daily ranking digest was posted for ``day``."""
+        day = day or datetime.now(timezone.utc).date().isoformat()
+        self._set_metadata("last_ranking_day", day)
+        if product_type is not None:
+            self._set_metadata(f"last_ranking_day:{product_type}", day)
+        self._conn.commit()
+
+    def claim_daily_ranking(
+        self,
+        day: str | None = None,
+        *,
+        product_type: str | None = None,
+    ) -> bool:
         """Return true once per UTC day and remember that day's printout."""
         day = day or datetime.now(timezone.utc).date().isoformat()
-        row = self._conn.execute(
-            "SELECT value FROM metadata WHERE key = 'last_ranking_day'"
-        ).fetchone()
-        if row is not None and row[0] == day:
+        if not self.daily_ranking_due(day, product_type=product_type):
             return False
-        self._conn.execute(
-            """
-            INSERT INTO metadata (key, value) VALUES ('last_ranking_day', ?)
-            ON CONFLICT(key) DO UPDATE SET value = excluded.value
-            """,
-            (day,),
+        self.mark_daily_ranking(day, product_type=product_type)
+        return True
+
+    def get_digest_snapshot(
+        self, product_type: str
+    ) -> list[dict[str, str]] | None:
+        """Return the last posted Top-N digest snapshot for ``product_type``."""
+        row = self._conn.execute(
+            "SELECT value FROM metadata WHERE key = ?",
+            (f"last_digest_snapshot:{product_type}",),
+        ).fetchone()
+        if row is None:
+            return None
+        try:
+            parsed = json.loads(row[0])
+        except json.JSONDecodeError:
+            return None
+        return parsed if isinstance(parsed, list) else None
+
+    def save_digest_snapshot(
+        self,
+        product_type: str,
+        snapshot: Sequence[dict[str, str]],
+    ) -> None:
+        """Persist the latest posted Top-N digest snapshot for ``product_type``."""
+        self._set_metadata(
+            f"last_digest_snapshot:{product_type}",
+            json.dumps(list(snapshot), separators=(",", ":"), sort_keys=True),
         )
         self._conn.commit()
-        return True
 
     def current_listings(
         self,

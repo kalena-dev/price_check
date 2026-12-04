@@ -296,6 +296,8 @@ def _build_ranked_card(
     rank: int,
     total: int,
     product_type: str,
+    *,
+    change_badge: str | None = None,
 ) -> dict:
     listing = deal.listing
     kind = "Laptop" if product_type == "laptop" else "Prebuilt"
@@ -348,13 +350,15 @@ def _build_ranked_card(
             "inline": True,
         })
 
+    author_name = (
+        f"{medal} RANK {rank} OF {total} · "
+        f"{icon} TOP {_category_name(product_type, plural=True).upper()}"
+    )
+    if change_badge:
+        author_name = f"{author_name} · {change_badge}"
+
     embed: dict = {
-        "author": {
-            "name": (
-                f"{medal} RANK {rank} OF {total} · "
-                f"{icon} TOP {_category_name(product_type, plural=True).upper()}"
-            )
-        },
+        "author": {"name": author_name},
         "title": f"#{rank} {kind} value — {_format_price(listing.price_cad)}",
         "description": description,
         "url": listing.url,
@@ -397,12 +401,14 @@ def build_digest_embeds(
     *,
     spotlight_count: int = 3,
     max_price_cad: Decimal = Decimal("3000"),
+    prev_snapshot: Sequence[dict[str, str]] | None = None,
 ) -> list[dict]:
-    """Build a scannable best-first daily digest: 1 Top-10 table + Top N cards.
+    """Build a scannable best-first deal digest: 1 Top-10 table + Top N cards.
 
     Fits comfortably in a single Discord webhook message (<= 4 embeds for the
     default spotlight_count=3) so users can compare all 10 deals at a glance
-    without scrolling through 20 giant cards.
+    without scrolling through 20 giant cards. When ``prev_snapshot`` is given,
+    new Top-10 entries, price changes, and rank shifts are highlighted inline.
     """
     trimmed = ranked[:10]
     if not trimmed:
@@ -413,9 +419,31 @@ def build_digest_embeds(
     plural = _category_name(product_type, plural=True)
     color = COLOR_RANKED_PREBUILT if product_type == "prebuilt" else COLOR_RANKED
 
+    prev_index: dict[tuple[str, str], tuple[int, Decimal | None]] = {}
+    if prev_snapshot is not None:
+        for idx, item in enumerate(prev_snapshot, start=1):
+            r = item.get("retailer")
+            s = item.get("sku")
+            if not r or not s:
+                continue
+            try:
+                p = Decimal(str(item["price_cad"])) if "price_cad" in item else None
+            except Exception:
+                p = None
+            prev_index[(str(r), str(s))] = (idx, p)
+
+    new_entries = 0
+    price_drops = 0
+    price_rises = 0
+    rank_moves = 0
+    spotlight_badges: dict[int, str] = {}
+
     lines: list[str] = []
+    curr_keys: set[tuple[str, str]] = set()
     for rank, deal in enumerate(trimmed, start=1):
         listing = deal.listing
+        key = (listing.retailer, listing.sku)
+        curr_keys.add(key)
         retailer_name = RETAILER_DISPLAY.get(listing.retailer, listing.retailer)
         val_emoji, _ = value_rating(deal.value_index)
         short = clean_listing_title(listing.title, max_len=66)
@@ -424,13 +452,62 @@ def build_digest_embeds(
             if listing.condition != "new"
             else ""
         )
+
+        title_badge = ""
+        price_delta_note = ""
+        rank_note = ""
+        if prev_snapshot is not None:
+            if key not in prev_index:
+                new_entries += 1
+                title_badge = " 🆕"
+                spotlight_badges[rank] = "🆕 NEW"
+            else:
+                prev_rank, prev_price = prev_index[key]
+                if prev_price is not None and listing.price_cad != prev_price:
+                    diff = listing.price_cad - prev_price
+                    if diff < 0:
+                        price_drops += 1
+                        saved = _format_price_short(-diff)
+                        price_delta_note = f" (📉 -{saved})"
+                        spotlight_badges[rank] = f"📉 -{saved}"
+                    else:
+                        price_rises += 1
+                        added = _format_price_short(diff)
+                        price_delta_note = f" (📈 +{added})"
+                if rank != prev_rank:
+                    rank_moves += 1
+                    shift = prev_rank - rank
+                    rank_note = f" `▲{shift}`" if shift > 0 else f" `▼{-shift}`"
+
         lines.append(
-            f"{_rank_badge(rank)} **[{short}]({listing.url})**\n"
-            f"　**{_format_price_short(listing.price_cad)}** · "
+            f"{_rank_badge(rank)}{rank_note} **[{short}]({listing.url})**{title_badge}\n"
+            f"　**{_format_price_short(listing.price_cad)}**{price_delta_note} · "
             f"`{_spec_pills(listing)}` · "
             f"{val_emoji} **{deal.value_index}** (Est. {_format_price_short(deal.fair_value_cad)}) · "
             f"{retailer_name} {_stock_dot(listing)}{cond}"
         )
+
+    header_prefix = ""
+    if prev_snapshot is not None:
+        dropped_off = len(set(prev_index.keys()) - curr_keys)
+        change_parts: list[str] = []
+        if new_entries:
+            change_parts.append(f"🆕 {new_entries} new in Top {total}")
+        if price_drops:
+            change_parts.append(
+                f"📉 {price_drops} price drop{'s' if price_drops != 1 else ''}"
+            )
+        if price_rises:
+            change_parts.append(
+                f"📈 {price_rises} price increase{'s' if price_rises != 1 else ''}"
+            )
+        if rank_moves and not new_entries:
+            change_parts.append(f"↕️ {rank_moves} rank shift{'s' if rank_moves != 1 else ''}")
+        if dropped_off:
+            change_parts.append(f"{dropped_off} dropped out")
+        if not change_parts:
+            change_parts.append("stock/condition updated")
+        header_prefix = f"✨ **What's new:** {' · '.join(change_parts)}\n\n"
 
     spotlights = max(0, min(spotlight_count, total, 9))
     footer_note = (
@@ -438,12 +515,13 @@ def build_digest_embeds(
         if spotlights
         else ""
     )
+    author_prefix = "DEAL DIGEST UPDATE" if prev_snapshot is not None else "DEAL DIGEST"
     overview = {
         "author": {
-            "name": f"DAILY DEAL DIGEST · UNDER {_format_price_short(max_price_cad)} CAD"
+            "name": f"{author_prefix} · UNDER {_format_price_short(max_price_cad)} CAD"
         },
         "title": f"{icon} Top {total} {plural} — Best Value Leaderboard",
-        "description": "\n\n".join(lines)[:4000],
+        "description": (header_prefix + "\n\n".join(lines))[:4000],
         "color": color,
         "timestamp": datetime.now(timezone.utc).isoformat(),
         "footer": {
@@ -456,7 +534,15 @@ def build_digest_embeds(
 
     embeds = [overview]
     for rank, deal in enumerate(trimmed[:spotlights], start=1):
-        embeds.append(_build_ranked_card(deal, rank, total, product_type))
+        embeds.append(
+            _build_ranked_card(
+                deal,
+                rank,
+                total,
+                product_type,
+                change_badge=spotlight_badges.get(rank),
+            )
+        )
     return embeds
 
 
@@ -484,10 +570,11 @@ def format_terminal_digest(ranked: list[RankedDeal], product_type: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def post(webhook_url: str, embeds: list[dict]) -> None:
-    """POST one or more embeds to a Discord webhook."""
+def post(webhook_url: str, embeds: list[dict]) -> bool:
+    """POST one or more embeds to a Discord webhook. Returns True on success."""
     if not embeds:
-        return
+        return True
+    ok = True
     # Discord accepts up to 10 embeds per request.
     for i in range(0, len(embeds), 10):
         chunk = embeds[i:i + 10]
@@ -496,13 +583,15 @@ def post(webhook_url: str, embeds: list[dict]) -> None:
             resp = httpx.post(webhook_url, json=payload, timeout=15.0)
         except Exception as e:
             logger.error("discord post failed: %s", e)
-            return
+            return False
         if resp.status_code >= 400:
             logger.error(
                 "discord webhook returned HTTP %s: %s",
                 resp.status_code,
                 resp.text[:300],
             )
+            ok = False
+    return ok
 
 
 def build_summary_embed(
