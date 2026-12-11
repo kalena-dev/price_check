@@ -63,17 +63,46 @@ CREATE TABLE IF NOT EXISTS metadata (
 class Store:
     """Thin SQLite wrapper keyed by ``(retailer, sku)``."""
 
-    def __init__(self, db_path: str | Path):
+    def __init__(self, db_path: str | Path, *, read_only: bool = False):
         self.db_path = str(db_path)
-        self._conn = sqlite3.connect(self.db_path)
-        self._conn.execute(_SCHEMA)
-        self._conn.executescript(_CATALOG_SCHEMA)
+        self.read_only = read_only
+        self._conn = sqlite3.connect(self.db_path, timeout=30.0)
+        self._conn.execute("PRAGMA busy_timeout = 30000")
+        if read_only:
+            self._conn.execute("PRAGMA query_only = ON")
+            return
+        self._conn.execute("PRAGMA journal_mode = WAL")
+        self._ensure_schema()
+
+    def _ensure_schema(self) -> None:
+        existing_tables = {
+            row[0]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'table'"
+            )
+        }
+        existing_indexes = {
+            row[0]
+            for row in self._conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'index'"
+            )
+        }
+        schema_changed = False
+        if (
+            not {"listings", "catalog", "metadata"}.issubset(existing_tables)
+            or "idx_catalog_type_seen" not in existing_indexes
+        ):
+            self._conn.execute(_SCHEMA)
+            self._conn.executescript(_CATALOG_SCHEMA)
+            schema_changed = True
         columns = {row[1] for row in self._conn.execute("PRAGMA table_info(catalog)")}
         if "availability" not in columns:
             self._conn.execute(
                 "ALTER TABLE catalog ADD COLUMN availability TEXT NOT NULL DEFAULT 'unknown'"
             )
-        self._conn.commit()
+            schema_changed = True
+        if schema_changed:
+            self._conn.commit()
 
     def close(self) -> None:
         self._conn.close()
@@ -264,11 +293,34 @@ class Store:
             ))
         return out
 
+    def mark_alerts_sent(self, listings: Sequence[Listing]) -> None:
+        """Persist ``last_alert_price_cad`` after Discord delivery is confirmed."""
+        if not listings:
+            return
+        now = datetime.now(timezone.utc).isoformat()
+        for listing in listings:
+            price = float(listing.price_cad)
+            self._conn.execute(
+                """
+                INSERT INTO listings (
+                    retailer, sku, last_price_cad, last_alert_price_cad, last_seen_at
+                ) VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(retailer, sku) DO UPDATE SET
+                    last_price_cad = excluded.last_price_cad,
+                    last_alert_price_cad = excluded.last_alert_price_cad,
+                    last_seen_at = excluded.last_seen_at
+                """,
+                (listing.retailer, listing.sku, price, price, now),
+            )
+        self._conn.commit()
+
     def upsert_and_diff(
         self,
         listing: Listing,
         threshold_cad: Decimal,
         drop_pct: float,
+        *,
+        record_alert: bool = True,
     ) -> AlertDecision:
         """Insert/update the listing, return whether to alert.
 
@@ -277,7 +329,10 @@ class Store:
         None  — silent.
 
         The row is always upserted regardless of alert outcome.
-        last_alert_price_cad is updated only when we actually fire an alert.
+        When ``record_alert`` is True (default), ``last_alert_price_cad`` is
+        updated immediately; callers that defer confirmation until external
+        delivery succeeds should pass ``record_alert=False`` and later call
+        ``mark_alerts_sent()``.
         """
         if listing.availability == "out_of_stock":
             self.record_listing(listing)
@@ -298,6 +353,7 @@ class Store:
         if row is None:
             if Decimal(str(price)) <= threshold_cad:
                 decision = AlertDecision(reason="NEW", prev_price=None)
+            alert_price = price if (record_alert and decision.reason == "NEW") else None
             self._conn.execute(
                 "INSERT INTO listings (retailer, sku, last_price_cad, "
                 "last_alert_price_cad, last_seen_at) VALUES (?, ?, ?, ?, ?)",
@@ -305,7 +361,7 @@ class Store:
                     listing.retailer,
                     listing.sku,
                     price,
-                    price if decision.reason == "NEW" else None,
+                    alert_price,
                     now,
                 ),
             )
@@ -323,7 +379,9 @@ class Store:
                 decision = AlertDecision(reason="NEW", prev_price=None)
 
             new_alert_price = (
-                price if decision.reason in ("NEW", "DROP") else last_alert_price
+                price
+                if (record_alert and decision.reason in ("NEW", "DROP"))
+                else last_alert_price
             )
             self._conn.execute(
                 "UPDATE listings SET last_price_cad = ?, last_alert_price_cad = ?, "

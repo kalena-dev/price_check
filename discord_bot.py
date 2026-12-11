@@ -59,7 +59,7 @@ def _current_ranking(product_type: str) -> list[RankedDeal]:
     max_age = float(config.get("max_age_hours", 36))
     key = "laptop_limit" if product_type == "laptop" else "prebuilt_limit"
     limit = min(10, int(config.get(key, 10)))
-    with Store(DB_PATH) as store:
+    with Store(DB_PATH, read_only=DB_PATH.exists()) as store:
         current = store.current_listings(
             product_type,
             max_age_hours=max_age,
@@ -75,7 +75,7 @@ def _current_ranking(product_type: str) -> list[RankedDeal]:
 
 def _daily_ranking_due(day: str) -> bool:
     """Read scheduler state without claiming the day."""
-    with Store(DB_PATH) as store:
+    with Store(DB_PATH, read_only=DB_PATH.exists()) as store:
         return store.daily_ranking_due(day)
 
 
@@ -178,18 +178,55 @@ async def _send_interaction_error(
         logger.exception("failed to send interaction error")
 
 
+_menu_generations: dict[int, int] = {}
+_MAX_TRACKED_MENUS = 1024
+
+
+def _menu_generation_key(
+    interaction: discord.Interaction,
+    view_key: object | None = None,
+) -> int | None:
+    message = getattr(interaction, "message", None)
+    msg_id = getattr(message, "id", None) if message is not None else None
+    if isinstance(msg_id, int):
+        return msg_id
+    if view_key is not None:
+        return id(view_key)
+    if message is not None:
+        return id(message)
+    return None
+
+
+def _bump_menu_generation(key: int | None) -> int:
+    if key is None:
+        return 0
+    gen = _menu_generations.pop(key, 0) + 1
+    _menu_generations[key] = gen
+    while len(_menu_generations) > _MAX_TRACKED_MENUS:
+        _menu_generations.pop(next(iter(_menu_generations)))
+    return gen
+
+
 async def _update_menu(
     interaction: discord.Interaction,
     product_type: str,
     page: int,
+    *,
+    view_key: object | None = None,
 ) -> None:
     """Refresh one public menu in place after acknowledging its interaction."""
+    key = _menu_generation_key(interaction, view_key)
+    generation = _bump_menu_generation(key)
     await interaction.response.defer()
     try:
         ranked = await asyncio.to_thread(_current_ranking, product_type)
+        if key is not None and _menu_generations.get(key) != generation:
+            return
         embed, view = _build_menu(ranked, product_type, page)
         await interaction.edit_original_response(embed=embed, view=view)
     except Exception as exc:
+        if key is not None and _menu_generations.get(key) != generation:
+            return
         # The existing message remains usable if either the catalog read or the
         # replacement fails. Only the user who clicked receives the error.
         await _send_interaction_error(interaction, product_type, exc)
@@ -240,7 +277,7 @@ class DealCarouselView(discord.ui.View):
         interaction: discord.Interaction,
         select: discord.ui.Select,
     ) -> None:
-        await _update_menu(interaction, select.values[0], 0)
+        await _update_menu(interaction, select.values[0], 0, view_key=self)
 
     @discord.ui.button(
         label="Previous",
@@ -254,7 +291,7 @@ class DealCarouselView(discord.ui.View):
         _button: discord.ui.Button,
     ) -> None:
         product_type, page, _ = _interaction_state(interaction)
-        await _update_menu(interaction, product_type, page - 1)
+        await _update_menu(interaction, product_type, page - 1, view_key=self)
 
     @discord.ui.button(
         label="Next",
@@ -268,7 +305,7 @@ class DealCarouselView(discord.ui.View):
         _button: discord.ui.Button,
     ) -> None:
         product_type, page, _ = _interaction_state(interaction)
-        await _update_menu(interaction, product_type, page + 1)
+        await _update_menu(interaction, product_type, page + 1, view_key=self)
 
     @discord.ui.button(
         label="Refresh",
@@ -282,7 +319,7 @@ class DealCarouselView(discord.ui.View):
         _button: discord.ui.Button,
     ) -> None:
         product_type, page, _ = _interaction_state(interaction)
-        await _update_menu(interaction, product_type, page)
+        await _update_menu(interaction, product_type, page, view_key=self)
 
 
 class DealBot(discord.Client):

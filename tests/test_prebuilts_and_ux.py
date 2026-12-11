@@ -102,6 +102,11 @@ def test_bestbuy_batch_availability_parses_shipping_and_pickup() -> None:
         "shipping": {"status": "SoldOutOnline", "purchasable": False},
         "pickup": {"status": "NotAvailable", "purchasable": False},
     }) == "out_of_stock"
+    # Online-only item with unknown shipping status and unavailable pickup must not be OOS.
+    assert parse_bestbuy_ecomm_availability({
+        "shipping": {"status": "Backorder"},
+        "pickup": {"status": "NotAvailable", "purchasable": False},
+    }) == "unknown"
 
     class FakeResp:
         status_code = 200
@@ -460,3 +465,72 @@ def test_buyram_monitor_diffs_restock_price_and_html_changes() -> None:
     }
     clusters = buyram_monitor.summarize_historical_updates(curr["products"])
     assert len(clusters) == 1 and clusters[0]["count"] == 2
+
+
+def test_discord_post_chunks_by_char_limit_and_retries_429(monkeypatch) -> None:
+    import notifier.discord as discord_mod
+
+    sent_batches: list[list[dict]] = []
+    sleeps: list[float] = []
+    responses = [
+        Mock(status_code=429, headers={"Retry-After": "0.25"}, text="rate limited", json=lambda: {"retry_after": 0.25}),
+        Mock(status_code=204, headers={}, text=""),
+        Mock(status_code=204, headers={}, text=""),
+    ]
+
+    def fake_post(_url, json, timeout):
+        sent_batches.append(json["embeds"])
+        return responses.pop(0)
+
+    monkeypatch.setattr(discord_mod.httpx, "post", fake_post)
+    monkeypatch.setattr(discord_mod.time, "sleep", lambda s: sleeps.append(s))
+
+    # 5 embeds of 1,500 chars each = 7,500 chars -> must split into 2 chunks <= 5,800 chars.
+    embeds = [{"title": f"Deal {i}", "description": "x" * 1490} for i in range(5)]
+    assert discord_mod.post("https://example.com/webhook", embeds) is True
+    assert sleeps == [0.25]
+    # 1st attempt got 429, retry succeeded (chunk 1 = 3 embeds), chunk 2 = 2 embeds.
+    assert [len(b) for b in sent_batches] == [3, 3, 2]
+    for batch in sent_batches:
+        assert sum(discord_mod._embed_char_count(e) for e in batch) <= discord_mod.MAX_CHARS_PER_POST
+
+
+def test_failed_alert_post_does_not_suppress_retry(tmp_path, monkeypatch) -> None:
+    pc = _prebuilt("RETRY1", "1899", cpu="7800X3D", gpu="RTX 5070")
+
+    class FakePrebuilts:
+        def search(self, _):
+            return [pc]
+
+    monkeypatch.setattr(watcher, "load_config", lambda _: {
+        "watch_tiers": {"mid": {"max_price_cad": 1500, "cpus": ["8845HS"]}},
+        "prebuilt_watch_tiers": {"mid_high": {"max_price_cad": 2000, "gpus": ["RTX 5070"]}},
+        "prebuilt_require_modern_cpu": True,
+        "retailers": [],
+        "prebuilt_retailers": ["bestbuy_prebuilts"],
+        "ranking": {"presentation": "menu"},
+    })
+    monkeypatch.setattr(watcher, "load_retailer", lambda *_: FakePrebuilts())
+    monkeypatch.setenv("DISCORD_WEBHOOK_URL", "https://example.com/webhook")
+
+    db = tmp_path / "retry.db"
+    args = argparse.Namespace(
+        config="unused", db=db, retailer=None, dry_run=False, debug=False, digest_preview=False
+    )
+
+    # First run fails webhook delivery -> alert must NOT be marked sent.
+    posted: list[list[dict]] = []
+    monkeypatch.setattr(watcher.notifier, "post", lambda _url, embeds: (posted.append(embeds), False)[1])
+    assert watcher.run(args) == 0
+    assert len(posted) == 1
+
+    # Second run succeeds -> alert is retried and then marked sent.
+    posted.clear()
+    monkeypatch.setattr(watcher.notifier, "post", lambda _url, embeds: (posted.append(embeds) or True))
+    assert watcher.run(args) == 0
+    assert len(posted) == 1
+
+    # Third run at same price -> already alerted, silent.
+    posted.clear()
+    assert watcher.run(args) == 0
+    assert posted == []

@@ -7,6 +7,7 @@ import logging
 import os
 import re
 import sys
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 from typing import Sequence
@@ -570,25 +571,104 @@ def format_terminal_digest(ranked: list[RankedDeal], product_type: str) -> str:
     return "\n".join(lines) + "\n"
 
 
-def post(webhook_url: str, embeds: list[dict]) -> bool:
+MAX_EMBEDS_PER_POST = 10
+MAX_CHARS_PER_POST = 5800
+
+
+def _embed_char_count(embed: dict) -> int:
+    """Count characters counted toward Discord's 6,000-char multi-embed limit."""
+    total = len(str(embed.get("title") or ""))
+    total += len(str(embed.get("description") or ""))
+    footer = embed.get("footer")
+    if isinstance(footer, dict):
+        total += len(str(footer.get("text") or ""))
+    author = embed.get("author")
+    if isinstance(author, dict):
+        total += len(str(author.get("name") or ""))
+    for field in embed.get("fields") or ():
+        if isinstance(field, dict):
+            total += len(str(field.get("name") or ""))
+            total += len(str(field.get("value") or ""))
+    return total
+
+
+def _chunk_embeds(
+    embeds: list[dict],
+    *,
+    max_embeds: int = MAX_EMBEDS_PER_POST,
+    max_chars: int = MAX_CHARS_PER_POST,
+) -> list[list[dict]]:
+    chunks: list[list[dict]] = []
+    current: list[dict] = []
+    current_chars = 0
+    for embed in embeds:
+        size = _embed_char_count(embed)
+        if current and (len(current) >= max_embeds or current_chars + size > max_chars):
+            chunks.append(current)
+            current = []
+            current_chars = 0
+        current.append(embed)
+        current_chars += size
+    if current:
+        chunks.append(current)
+    return chunks
+
+
+def _retry_after_seconds(resp: httpx.Response) -> float:
+    retry_after: float | None = None
+    try:
+        body = resp.json()
+        if isinstance(body, dict) and body.get("retry_after") is not None:
+            retry_after = float(body["retry_after"])
+    except Exception:
+        pass
+    if retry_after is None:
+        headers = getattr(resp, "headers", None)
+        header = headers.get("Retry-After") if headers is not None else None
+        if header is not None:
+            try:
+                retry_after = float(header)
+            except ValueError:
+                retry_after = None
+    if retry_after is None or retry_after < 0:
+        return 1.0
+    return min(retry_after, 60.0)
+
+
+def post(
+    webhook_url: str,
+    embeds: list[dict],
+    *,
+    max_rate_limit_retries: int = 3,
+) -> bool:
     """POST one or more embeds to a Discord webhook. Returns True on success."""
     if not embeds:
         return True
     ok = True
-    # Discord accepts up to 10 embeds per request.
-    for i in range(0, len(embeds), 10):
-        chunk = embeds[i:i + 10]
+    # Discord accepts up to 10 embeds and 6,000 total embed chars per request.
+    for chunk in _chunk_embeds(embeds):
         payload = {"embeds": chunk}
-        try:
-            resp = httpx.post(webhook_url, json=payload, timeout=15.0)
-        except Exception as e:
-            logger.error("discord post failed: %s", e)
-            return False
-        if resp.status_code >= 400:
+        resp = None
+        for attempt in range(max_rate_limit_retries + 1):
+            try:
+                resp = httpx.post(webhook_url, json=payload, timeout=15.0)
+            except Exception as e:
+                logger.error("discord post failed: %s", e)
+                return False
+            if resp.status_code == 429 and attempt < max_rate_limit_retries:
+                delay = _retry_after_seconds(resp)
+                logger.warning(
+                    "discord webhook rate-limited (HTTP 429); retrying in %.2fs",
+                    delay,
+                )
+                time.sleep(delay)
+                continue
+            break
+        if resp is None or resp.status_code >= 400:
             logger.error(
                 "discord webhook returned HTTP %s: %s",
-                resp.status_code,
-                resp.text[:300],
+                resp.status_code if resp is not None else "unknown",
+                resp.text[:300] if resp is not None else "",
             )
             ok = False
     return ok

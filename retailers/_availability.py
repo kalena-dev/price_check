@@ -390,6 +390,8 @@ def parse_bestbuy_ecomm_availability(entry: object) -> Availability:
             return "in_stock"
         if status == "out_of_stock" or channel.get("purchasable") is False:
             states.append("out_of_stock")
+        else:
+            states.append("unknown")
     if states and all(s == "out_of_stock" for s in states):
         return "out_of_stock"
     return "unknown"

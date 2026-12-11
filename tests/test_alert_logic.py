@@ -98,3 +98,29 @@ def test_separate_retailers_tracked_independently(store: Store) -> None:
     # Same SKU at different retailers should both fire NEW.
     assert a.reason == "NEW"
     assert b.reason == "NEW"
+
+
+def test_store_uses_wal_and_readonly_does_not_block_on_writer(tmp_path) -> None:
+    import sqlite3
+
+    db = tmp_path / "wal.db"
+    with Store(db) as writer_store:
+        writer_store.record_listing(_listing(1799, sku="WAL1"))
+        mode = writer_store._conn.execute("PRAGMA journal_mode").fetchone()[0]
+        timeout = writer_store._conn.execute("PRAGMA busy_timeout").fetchone()[0]
+        assert mode.lower() == "wal"
+        assert timeout >= 30000
+
+    # Hold an active write lock on a separate connection and verify read_only Store
+    # succeeds immediately without DDL lock contention.
+    locker = sqlite3.connect(str(db), isolation_level=None)
+    try:
+        locker.execute("BEGIN IMMEDIATE")
+        with Store(db, read_only=True) as reader:
+            rows = reader.current_listings("laptop")
+            assert len(rows) == 1 and rows[0].sku == "WAL1"
+            with pytest.raises(sqlite3.OperationalError):
+                reader.record_listing(_listing(1699, sku="FAIL"))
+    finally:
+        locker.execute("ROLLBACK")
+        locker.close()

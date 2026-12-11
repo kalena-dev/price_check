@@ -151,7 +151,7 @@ def _print_digest_preview(config: dict, db_path: Path) -> int:
     laptop_limit = min(10, int(ranking_config.get("laptop_limit", 10)))
     prebuilt_limit = min(10, int(ranking_config.get("prebuilt_limit", 10)))
 
-    with Store(db_path) as store:
+    with Store(db_path, read_only=Path(db_path).exists()) as store:
         laptop_ranked = rank_listings(
             store.current_listings(
                 "laptop", max_age_hours=max_age, max_price_cad=max_price,
@@ -241,6 +241,8 @@ def run(args: argparse.Namespace) -> int:
 
     embeds_to_post: list[dict] = []
     posted_alert_records: list[tuple[Listing, str, Decimal | None]] = []
+    alerts_to_mark: list[Listing] = []
+    pending_alert_keys: set[tuple[str, str]] = set()
 
     for key in retailer_keys:
         try:
@@ -300,15 +302,22 @@ def run(args: argparse.Namespace) -> int:
                     )
                 continue
 
-            decision = store.upsert_and_diff(listing, ceiling, drop_pct)
+            decision = store.upsert_and_diff(
+                listing, ceiling, drop_pct, record_alert=False
+            )
             if decision.reason is None:
                 continue
+            listing_key = (listing.retailer, listing.sku)
+            if listing_key in pending_alert_keys:
+                continue
+            pending_alert_keys.add(listing_key)
             stats[f"alert_{decision.reason.lower()}"] += 1
             log.info(
                 "%s LAPTOP %s %s — $%s",
                 decision.reason, listing.retailer, listing.cpu, listing.price_cad,
             )
             if webhook_url:
+                alerts_to_mark.append(listing)
                 if len(retailer_alerts) < max_per_retailer:
                     retailer_alerts.append(
                         notifier.build_embed(listing, decision.reason, decision.prev_price)
@@ -402,9 +411,15 @@ def run(args: argparse.Namespace) -> int:
                         )
                     continue
 
-                decision = store.upsert_and_diff(listing, ceiling, drop_pct)
+                decision = store.upsert_and_diff(
+                    listing, ceiling, drop_pct, record_alert=False
+                )
                 if decision.reason is None:
                     continue
+                listing_key = (listing.retailer, listing.sku)
+                if listing_key in pending_alert_keys:
+                    continue
+                pending_alert_keys.add(listing_key)
                 stats[f"alert_{decision.reason.lower()}"] += 1
                 log.info(
                     "%s PREBUILT %s %s/%s — $%s",
@@ -412,6 +427,7 @@ def run(args: argparse.Namespace) -> int:
                     listing.cpu, listing.price_cad,
                 )
                 if webhook_url:
+                    alerts_to_mark.append(listing)
                     if len(retailer_alerts) < max_per_retailer:
                         retailer_alerts.append(
                             notifier.build_embed(
@@ -446,8 +462,17 @@ def run(args: argparse.Namespace) -> int:
             final_alert_embeds.insert(
                 0, notifier.build_alert_digest_embed(posted_alert_records)
             )
-        notifier.post(webhook_url, final_alert_embeds)
-        log.info("posted %d alert embeds to Discord", len(final_alert_embeds))
+        sent = notifier.post(webhook_url, final_alert_embeds)
+        if sent is not False:
+            if store is not None:
+                store.mark_alerts_sent(alerts_to_mark)
+            log.info("posted %d alert embeds to Discord", len(final_alert_embeds))
+        else:
+            log.error(
+                "failed to post %d alert embeds to Discord; leaving %d alert(s) unmarked for retry",
+                len(final_alert_embeds),
+                len(alerts_to_mark),
+            )
 
     # Daily webhook value rankings:
     #   "digest" — scannable Top-10 leaderboard + Top N spotlight cards per category

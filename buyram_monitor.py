@@ -509,10 +509,11 @@ def run_monitor(args: argparse.Namespace) -> int:
     webhook_url = os.getenv("DISCORD_WEBHOOK_URL", "").strip() if args.webhook else ""
 
     stop_requested = False
+    stop_signal: int | None = None
 
     def _handle_stop(signum, _frame):
-        nonlocal stop_requested
-        logger.info("Received signal %s; stopping cleanly...", signum)
+        nonlocal stop_requested, stop_signal
+        stop_signal = signum
         stop_requested = True
 
     signal.signal(signal.SIGINT, _handle_stop)
@@ -652,6 +653,9 @@ def run_monitor(args: argparse.Namespace) -> int:
             sleep_until = time.monotonic() + backoff
             while not stop_requested and time.monotonic() < sleep_until:
                 time.sleep(min(0.5, sleep_until - time.monotonic()))
+
+    if stop_signal is not None:
+        logger.info("Received signal %s; stopping cleanly...", stop_signal)
 
     return 0
 

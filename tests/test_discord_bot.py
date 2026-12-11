@@ -280,3 +280,57 @@ def test_slash_ranking_sends_one_public_embed_with_controls() -> None:
         assert _button(kwargs["view"], NEXT_CUSTOM_ID).disabled is False
 
     asyncio.run(exercise())
+
+
+def test_stale_carousel_click_does_not_overwrite_newer_page() -> None:
+    async def exercise() -> None:
+        ranked = _ranked("laptop", "900", "1200", "1500")
+        source_embed, _ = _build_menu(ranked, "laptop", 0)
+        msg = SimpleNamespace(id=424242, embeds=[source_embed])
+        first_interaction = SimpleNamespace(
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            edit_original_response=AsyncMock(),
+            message=msg,
+        )
+        second_interaction = SimpleNamespace(
+            response=SimpleNamespace(defer=AsyncMock()),
+            followup=SimpleNamespace(send=AsyncMock()),
+            edit_original_response=AsyncMock(),
+            message=msg,
+        )
+        view = DealCarouselView(product_type="laptop", page=0, total=3)
+
+        first_started = asyncio.Event()
+        release_first = asyncio.Event()
+        call_index = 0
+
+        async def fake_to_thread(fn, *args, **kwargs):
+            nonlocal call_index
+            call_index += 1
+            if call_index == 1:
+                first_started.set()
+                await release_first.wait()
+            return fn(*args, **kwargs)
+
+        with (
+            patch("discord_bot._current_ranking", return_value=ranked),
+            patch("discord_bot.asyncio.to_thread", side_effect=fake_to_thread),
+        ):
+            t1 = asyncio.create_task(
+                discord_bot._update_menu(first_interaction, "laptop", 1, view_key=view)
+            )
+            await first_started.wait()
+            t2 = asyncio.create_task(
+                discord_bot._update_menu(second_interaction, "laptop", 2, view_key=view)
+            )
+            await t2
+            release_first.set()
+            await t1
+
+        first_interaction.edit_original_response.assert_not_awaited()
+        second_interaction.edit_original_response.assert_awaited_once()
+        kwargs = second_interaction.edit_original_response.await_args.kwargs
+        assert _parse_menu_state(kwargs["embed"]) == ("laptop", 2, 3)
+
+    asyncio.run(exercise())
